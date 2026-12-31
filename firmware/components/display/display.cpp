@@ -8,9 +8,10 @@
 // Buttons: A (left) / C (right) switch pages (held 0.8 s: backlight darker / brighter, repeating while held),
 // B (middle) held for 1.5 s stops / starts the SD recording;
 // a short press of B on the G page resets the peak values, on the STATUS page it starts the magnetometer
-// calibration (a page of its own until it ends: B finishes, A / C cancel).
+// calibration (a page of its own until it ends: B finishes, A / C cancel), on the BLE page it turns RaceBox mode
+// on / off.
 //
-// Pages: 0 speed + G, 1 G circle, 2 status, 3 GNSS details (satellites in the sky).
+// Pages: 0 speed + G, 1 G circle, 2 status, 3 GNSS details (satellites in the sky), 4 BLE (RaceBox mode).
 
 #include "logger_status.h"
 
@@ -49,10 +50,10 @@ constexpr gpio_num_t kBtnA = GPIO_NUM_39, kBtnB = GPIO_NUM_38, kBtnC = GPIO_NUM_
 constexpr int W = 320, H = 240;
 constexpr int kBandH = 24;  // 10 bands per frame, 15 KB per band buffer
 constexpr int kFrameMs = 100;  // buttons and state; the screen is redrawn every kRedrawFrames[page] of these
-constexpr int kPages = 4;
-// Redraw every n-th frame per page: G 10 fps, SPEED 5 fps, STATUS / GNSS 2 fps. Drawing is most of the CPU
+constexpr int kPages = 5;
+// Redraw every n-th frame per page: G 10 fps, SPEED 5 fps, STATUS / GNSS / BLE 2 fps. Drawing is most of the CPU
 // time, and with less of it the CPU spends more time at the lower DFS frequency.
-constexpr int kRedrawFrames[] = {2, 1, 5, 5};
+constexpr int kRedrawFrames[] = {2, 1, 5, 5, 5};
 static_assert(sizeof(kRedrawFrames) / sizeof(kRedrawFrames[0]) == kPages);
 
 // The panel takes big-endian RGB565, so the buffers hold byte-swapped values.
@@ -256,7 +257,9 @@ void drawTopBar(const Status& s, int64_t now) {
 
   const int bars = !s.wifiUp ? 0 : s.rssi > -55 ? 4 : s.rssi > -65 ? 3 : s.rssi > -75 ? 2 : 1;
   drawSignal(190, 4, bars, s.wifiUp ? kGreen : s.apClients ? kCyan : kDim);
-  if (s.bleClients) text(208, 11, "BT", 1, kCyan);  // only while a config client is connected
+  // Only while a client is connected: RB = one is getting the records as RaceBox messages
+  if (s.raceboxClients) text(208, 11, "RB", 1, kGreen);
+  else if (s.bleClients) text(208, 11, "BT", 1, kCyan);
   if (s.batteryValid) drawBattery(226, 5, s);
 
   if (s.unixUs) {
@@ -274,7 +277,7 @@ void drawTopBar(const Status& s, int64_t now) {
 void drawButtonBar(const Status& s) {
   if (bandY + kBandH < H - 14) return;
   fillRect(0, H - 14, W, 14, kBar);
-  static const char* const kNames[kPages] = {"SPEED", "G", "STATUS", "GNSS"};
+  static const char* const kNames[kPages] = {"SPEED", "G", "STATUS", "GNSS", "BLE"};
   textCenter(68, H - 11, "<", 1, kGray);
   textCenter(252, H - 11, ">", 1, kGray);
   textCenter(160, H - 11, s.rec == 1 ? "HOLD: STOP REC" : "HOLD: START REC", 1, s.rec == 1 ? kRed : kGray);
@@ -286,6 +289,7 @@ void drawButtonBar(const Status& s) {
   }
   if (page == 1) textCenter(160, H - 22, "PRESS: RESET PEAK", 1, kDim);
   if (page == 2) textCenter(160, H - 22, "PRESS: MAG CAL", 1, kDim);
+  if (page == 4) textCenter(160, H - 22, s.raceboxOn ? "PRESS: RACEBOX MODE OFF" : "PRESS: RACEBOX MODE ON", 1, kDim);
   for (int i = 0; i < kPages; i++) fillRect(4 + i * 8, H - 9, 5, 5, i == page ? kCyan : kTrack);
   textRight(W - 4, H - 11, kNames[page], 1, kDim);
 }
@@ -494,6 +498,27 @@ void drawStatusPage(const Status& s, int64_t now, int rate) {
     snprintf(b, sizeof(b), "%d%%%s", s.batteryLevel, s.batteryFull ? " FULL" : s.batteryCharging ? " CHARGING" : "");
     row("BAT", b, s.batteryCharging || s.batteryFull ? kCyan : s.batteryLevel <= 25 ? kRed : kWhite);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Page 4: BLE. RaceBox mode (B turns it on / off), the advertised name, the clients
+
+void drawBlePage(const Status& s) {
+  char b[48];
+  text(6, 30, "RACEBOX MODE", 2, kDim);
+  text(6, 52, s.raceboxOn ? "ON" : "OFF", 5, s.raceboxOn ? kGreen : kGray);
+  text(6, 104, "NAME", 2, kDim);
+  text(6, 122, s.bleName, 2, kWhite);
+  text(6, 148, "CLIENTS", 2, kDim);
+  if (s.raceboxOn) {
+    snprintf(b, sizeof(b), "%d  RACEBOX DATA %d", s.bleClients, s.raceboxClients);
+    text(6, 166, b, 2, s.raceboxClients ? kGreen : s.bleClients ? kWhite : kDim);
+  } else {
+    snprintf(b, sizeof(b), "%d", s.bleClients);
+    text(6, 166, b, 2, s.bleClients ? kWhite : kDim);
+  }
+  text(6, 194, s.raceboxOn ? "SENDS EVERY RECORD TO RACEBOX RECEIVERS" : "CONFIG ONLY (WEB PAGE / BLE-CONFIG)", 1,
+       kDim);
 }
 
 // ---------------------------------------------------------------------------
@@ -811,7 +836,8 @@ void magCalEnd(bool finish, int64_t now) {
 }
 
 // A / C: previous / next page on release; held 0.8 s: backlight darker / brighter (again every 0.5 s while
-// held, saved once both are released). B held 1.5 s: SD stop / start; B short on the G page: reset peaks.
+// held, saved once both are released). B held 1.5 s: SD stop / start; B short on the G page: reset peaks, on
+// the STATUS page: magnetometer calibration, on the BLE page: RaceBox mode on / off.
 constexpr int64_t kBlHoldUs = 800000, kBlRepeatUs = 500000;
 struct PageButton {
   gpio_num_t pin;
@@ -876,6 +902,8 @@ void pollButtons(int64_t now) {
         magSessionKnown = true;
         magCollecting = true;
         magStartAt = magLocalAt = now;
+      } else if (page == 4) {
+        onRaceBoxToggle();
       }
     }
     downAt = 0;
@@ -959,6 +987,8 @@ void displayTask(void*) {
         drawGPage(s, now);
       } else if (page == 3) {
         drawGnssPage(s, now, rate);
+      } else if (page == 4) {
+        drawBlePage(s);
       } else {
         drawStatusPage(s, now, rate);
       }

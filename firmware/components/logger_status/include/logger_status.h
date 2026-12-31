@@ -8,7 +8,10 @@ namespace logger {
 
 struct Status {
   // Links
-  int bleClients;        // BLE config clients connected now
+  int bleClients;        // BLE clients connected now (config and RaceBox)
+  bool raceboxOn;        // RaceBox mode: looks like a RaceBox Mini over BLE
+  int raceboxClients;    // clients getting the records as RaceBox messages now
+  char bleName[32];      // the advertised name: "logbo-XXXX", or "RaceBox Mini 1XXXXXXXXX" in RaceBox mode
   bool batteryValid;     // a battery source (battery base or IP5306 with I2C); false: show nothing
   uint8_t batteryLevel;  // 0..100 % (see imu::Battery)
   bool batteryCharging, batteryFull;
@@ -81,6 +84,9 @@ bool displaySetBacklight(int level);
 // Implemented by the logger, called by the display on a long press: stops the SD recording and makes the
 // card safe to remove; otherwise tries to start recording (after SAFE, SD ERR, or a card inserted late).
 void onLongPress();
+
+// Implemented by the logger, called by the display (B on the BLE page): RaceBox mode on / off.
+void onRaceBoxToggle();
 
 // Implemented by the logger, called by the display: start collecting for the magnetometer calibration,
 // finish it (fit, apply, save; the result shows up in Status::magCalResult), or cancel it.

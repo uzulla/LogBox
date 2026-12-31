@@ -328,7 +328,8 @@ void start(int rxPin, int txPin, int rateHz, Callback cb) {
   ESP_ERROR_CHECK(uart_driver_install(kUart, 4096, 0, 0, nullptr, ESP_INTR_FLAG_IRAM));
   ESP_ERROR_CHECK(uart_param_config(kUart, &cfg));
   ESP_ERROR_CHECK(uart_set_pin(kUart, txPin, rxPin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
-  xTaskCreate(task, "gnss", 4096, nullptr, 10, nullptr);
+  // The callback runs here: it writes the log row, the UDP JSON and (RaceBox mode) the BLE notifications
+  xTaskCreate(task, "gnss", 6144, nullptr, 10, nullptr);
 }
 
 Stats stats() {

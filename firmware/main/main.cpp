@@ -119,16 +119,45 @@ static bool radioApOn = true, radioStaOn = true;                // this boot (se
 struct BleClient {
   uint16_t handle;
   int listStart;
+  bool racebox;  // subscribed to the RaceBox UART TX characteristic: gets every record as a RaceBox message
 };
 static BleClient bleClients[CONFIG_BT_NIMBLE_MAX_CONNECTIONS];
 static std::atomic<uint32_t> wifiListGen{1};  // bumped on every change of the list (shown as "gen")
 static int bleClientCount = 0;
 static portMUX_TYPE bleClientsLock = portMUX_INITIALIZER_UNLOCKED;
+static std::atomic<int> raceboxClients{0};  // clients with racebox set
+
+// With bleClientsLock held
+static void countRaceBoxClients() {
+  int n = 0;
+  for (int i = 0; i < bleClientCount; i++) n += bleClients[i].racebox;
+  raceboxClients = n;
+}
 
 static void bleClientAdd(uint16_t handle) {
   taskENTER_CRITICAL(&bleClientsLock);
-  if (bleClientCount < CONFIG_BT_NIMBLE_MAX_CONNECTIONS) bleClients[bleClientCount++] = {handle, 0};
+  if (bleClientCount < CONFIG_BT_NIMBLE_MAX_CONNECTIONS) bleClients[bleClientCount++] = {handle, 0, false};
   taskEXIT_CRITICAL(&bleClientsLock);
+}
+
+static void bleClientSetRaceBox(uint16_t handle, bool on) {
+  taskENTER_CRITICAL(&bleClientsLock);
+  for (int i = 0; i < bleClientCount; i++) {
+    if (bleClients[i].handle == handle) bleClients[i].racebox = on;
+  }
+  countRaceBoxClients();
+  taskEXIT_CRITICAL(&bleClientsLock);
+}
+
+// Connection handles of the RaceBox clients into out (CONFIG_BT_NIMBLE_MAX_CONNECTIONS entries); returns how many.
+static int raceBoxClientHandles(uint16_t* out) {
+  taskENTER_CRITICAL(&bleClientsLock);
+  int n = 0;
+  for (int i = 0; i < bleClientCount; i++) {
+    if (bleClients[i].racebox) out[n++] = bleClients[i].handle;
+  }
+  taskEXIT_CRITICAL(&bleClientsLock);
+  return n;
 }
 
 static void bleClientRemove(uint16_t handle) {
@@ -139,6 +168,7 @@ static void bleClientRemove(uint16_t handle) {
       break;
     }
   }
+  countRaceBoxClients();
   taskEXIT_CRITICAL(&bleClientsLock);
 }
 
@@ -370,7 +400,7 @@ static void onWifiEvent(void*, esp_event_base_t base, int32_t id, void* data) {
 
 // ---------------------------------------------------------------------------
 // Radio switches: the soft AP and the STA can each be turned off. Saved in NVS namespace "radio" (u8 "ap" /
-// "sta", missing = on) and applied at the next boot. Both off: Wi-Fi is not started at all; BLE stays, so the
+// "sta", missing = on) and applied at the next boot (RaceBox mode, "rbx", is kept there too: see the BLE part). Both off: Wi-Fi is not started at all; BLE stays, so the
 // Web page / tools/ble-config.py can turn them back on.
 
 
@@ -389,7 +419,7 @@ static bool radioSave(const char* key, bool on) {
   if (nvs_open("radio", NVS_READWRITE, &h) != ESP_OK) return false;
   const bool ok = nvs_set_u8(h, key, on) == ESP_OK && nvs_commit(h) == ESP_OK;
   nvs_close(h);
-  if (ok) ESP_LOGI(TAG, "radio: %s %s from the next boot", key, on ? "on" : "off");
+  if (ok) ESP_LOGI(TAG, "radio: %s %s saved", key, on ? "on" : "off");
   return ok;
 }
 
@@ -463,6 +493,14 @@ static void initWifi() {
 //   wifi   (read):  the Wi-Fi networks (no passwords); (write): add / update / delete one, see wifinets.h
 //   ctrl   (read):  magnetometer calibration state and the radio switches, see ctrlJson()
 //          (write): one command, see onCtrlWrite()
+//
+// RaceBox mode (off unless turned on: the screen's BLE page, ctrl "rbx=1", console "racebox 1"; saved, and it
+// takes effect at once): the logger also looks like a RaceBox Mini to a BLE client. It is advertised as
+// "RaceBox Mini <10 digits>" instead of "logbo-XXXX" (the config service's UUID stays in the advertisement, so
+// the page and ble-config.py still find it), and a client that subscribes to the TX characteristic of the
+// RaceBox's Nordic UART service gets every record as a RaceBox Data Message (record::toRaceBox), like
+// esp32-racebox's bridge expects. The service is always there (services cannot be added once the host runs);
+// with the mode off nothing is sent on it. Its characteristics need no encryption.
 
 // 128-bit UUIDs are stored little-endian.
 static constexpr ble_uuid128_t uuid128(const uint8_t (&be)[16]) {
@@ -482,8 +520,68 @@ static constexpr ble_uuid128_t kConfigWifi = uuid128(
 static constexpr ble_uuid128_t kConfigCtrl = uuid128(
     {0x9B, 0x3C, 0x00, 0x04, 0x4E, 0x5F, 0x4A, 0x2B, 0x8C, 0x6D, 0x2F, 0x1E, 0x0A, 0x7B, 0x5C, 0x3D});
 
+// 6E400001-B5A3-F393-E0A9-E50E24DCCA9E (Nordic UART service), ...0002 (RX: written by the client), ...0003 (TX: notify)
+static constexpr ble_uuid128_t kUartService = uuid128(
+    {0x6E, 0x40, 0x00, 0x01, 0xB5, 0xA3, 0xF3, 0x93, 0xE0, 0xA9, 0xE5, 0x0E, 0x24, 0xDC, 0xCA, 0x9E});
+static constexpr ble_uuid128_t kUartRx = uuid128(
+    {0x6E, 0x40, 0x00, 0x02, 0xB5, 0xA3, 0xF3, 0x93, 0xE0, 0xA9, 0xE5, 0x0E, 0x24, 0xDC, 0xCA, 0x9E});
+static constexpr ble_uuid128_t kUartTx = uuid128(
+    {0x6E, 0x40, 0x00, 0x03, 0xB5, 0xA3, 0xF3, 0x93, 0xE0, 0xA9, 0xE5, 0x0E, 0x24, 0xDC, 0xCA, 0x9E});
+
 static uint8_t ownAddrType;
 static std::atomic<bool> configWindowOpen{true};
+static std::atomic<bool> raceboxOn{false};     // RaceBox mode
+static char raceboxName[32];                   // "RaceBox Mini 1XXXXXXXXX", the name advertised in RaceBox mode
+static uint16_t uartTxHandle;
+static std::atomic<uint32_t> raceboxDropped{0};  // messages not (completely) sent: no buffer, link too slow
+
+// The saved switch (NVS radio/rbx, missing = off), read at boot; changed with setRaceBoxMode().
+static bool raceboxSaved() {
+  nvs_handle_t h;
+  if (nvs_open("radio", NVS_READONLY, &h) != ESP_OK) return false;
+  uint8_t v = 0;
+  const bool on = nvs_get_u8(h, "rbx", &v) == ESP_OK && v != 0;
+  nvs_close(h);
+  return on;
+}
+
+// {"on":true,"name":"RaceBox Mini 1123456789","clients":1}: the mode, the name it is advertised with in RaceBox
+// mode, and how many clients are getting the messages now
+static size_t raceboxJson(char* buf, size_t size) {
+  const bool on = raceboxOn;
+  const int n = snprintf(buf, size, "{\"on\":%s,\"name\":\"%s\",\"clients\":%d}", on ? "true" : "false",
+                         raceboxName, on ? raceboxClients.load() : 0);
+  return n > 0 && static_cast<size_t>(n) < size ? n : 0;
+}
+
+// Turns RaceBox mode on / off now (new advertised name; clients stay connected) and saves it. False: not saved
+// (applied all the same, until the next boot).
+static bool setRaceBoxMode(bool on);
+
+// One record to every RaceBox client, cut into notifications of what the client's MTU takes (20 bytes without
+// an MTU exchange, like the real device; the bridge asks for more and gets the 88 bytes in one). Called from
+// the task that made the record. Nothing is queued here: what NimBLE can't take now is dropped.
+static void notifyRaceBox(const record::Record& r) {
+  if (!raceboxOn || !raceboxClients) return;
+  uint8_t frame[record::kRaceBoxFrameLen];
+  if (!record::toRaceBox(r, frame, sizeof(frame))) return;
+  uint16_t handles[CONFIG_BT_NIMBLE_MAX_CONNECTIONS];
+  const int n = raceBoxClientHandles(handles);
+  for (int i = 0; i < n; i++) {
+    const uint16_t mtu = ble_att_mtu(handles[i]);
+    if (mtu <= 3) continue;  // 0: the connection has just gone
+    const size_t chunk = mtu - 3;
+    for (size_t off = 0; off < sizeof(frame); off += chunk) {
+      const size_t len = sizeof(frame) - off < chunk ? sizeof(frame) - off : chunk;
+      os_mbuf* om = ble_hs_mbuf_from_flat(frame + off, len);
+      // The rest of the message is left out too: the client's parser finds the next one by its checksum
+      if (!om || ble_gatts_notify_custom(handles[i], uartTxHandle, om) != 0) {
+        raceboxDropped++;
+        break;
+      }
+    }
+  }
+}
 
 // {"level":75,"charging":false,"full":false,"mv":3912,"ma":-180} (mv / ma only with the battery base and when
 // asked for), or null without a battery source.
@@ -560,12 +658,14 @@ static size_t magCalJsonOnly(char* buf, size_t size) {
   return n > 0 && static_cast<size_t>(n) < size ? n : 0;
 }
 
-// ctrl read: {"magcal":{...magCalJsonOnly},"radio":{...radioJson},"backlight":{"level":5,"levels":5}}
+// ctrl read: {"magcal":{...magCalJsonOnly},"radio":{...radioJson},"backlight":{"level":5,"levels":5},
+//             "racebox":{...raceboxJson}}
 static size_t ctrlJson(char* buf, size_t size) {
-  char mag[256], radio[96];
-  if (!magCalJsonOnly(mag, sizeof(mag)) || !radioJson(radio, sizeof(radio))) return 0;
-  const int n = snprintf(buf, size, "{\"magcal\":%s,\"radio\":%s,\"backlight\":{\"level\":%d,\"levels\":%d}}", mag,
-                         radio, logger::displayBacklight(), logger::kBacklightLevels);
+  char mag[256], radio[96], rbx[96];
+  if (!magCalJsonOnly(mag, sizeof(mag)) || !radioJson(radio, sizeof(radio)) || !raceboxJson(rbx, sizeof(rbx))) return 0;
+  const int n = snprintf(buf, size,
+                         "{\"magcal\":%s,\"radio\":%s,\"backlight\":{\"level\":%d,\"levels\":%d},\"racebox\":%s}", mag,
+                         radio, logger::displayBacklight(), logger::kBacklightLevels, rbx);
   return n > 0 && static_cast<size_t>(n) < size ? n : 0;
 }
 
@@ -584,6 +684,7 @@ static void rebootSoon() {
 //   mag=start / done / cancel / clear  magnetometer calibration (as the STATUS page and the serial console)
 //   wifi=clear                         forget all Wi-Fi networks
 //   ap=0 / ap=1, sta=0 / sta=1         turn the soft AP / the STA off or on from the next boot
+//   rbx=0 / rbx=1                      RaceBox mode off / on (at once, saved)
 //   bl=1 .. bl=5                       backlight brightness (saved; also A / C held on the unit)
 //   reboot=1
 // Unknown commands, and a calibration finish that fails, are refused with ATT error 0x13 (value not allowed);
@@ -609,6 +710,10 @@ static int onCtrlWrite(const char* cmd) {
     const char* v = strchr(cmd, '=') + 1;
     if (strcmp(v, "0") && strcmp(v, "1")) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     if (!radioSave(cmd[0] == 'a' ? "ap" : "sta", v[0] == '1')) return BLE_ATT_ERR_UNLIKELY;
+  } else if (!strncmp(cmd, "rbx=", 4)) {
+    const char* v = cmd + 4;
+    if (strcmp(v, "0") && strcmp(v, "1")) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    if (!setRaceBoxMode(v[0] == '1')) return BLE_ATT_ERR_UNLIKELY;  // applied, not saved
   } else if (!strncmp(cmd, "bl=", 3)) {
     const char* v = cmd + 3;
     if (v[0] < '1' || v[0] > '0' + logger::kBacklightLevels || v[1]) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
@@ -637,7 +742,7 @@ static int replyRead(ble_gatt_access_ctxt* ctxt, const char* what, const char* j
 
 static int onCtrlAccess(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*) {
   if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
-    char json[480];  // magcal (<256) + radio (<96) + backlight
+    char json[512];  // magcal (<256) + radio (<96) + backlight + racebox (<96); an attribute holds at most 512
     const size_t n = ctrlJson(json, sizeof(json));
     return replyRead(ctxt, "ctrl", json, n);
   }
@@ -713,6 +818,23 @@ static const ble_gatt_svc_def kConfigSvcs[] = {
     {},
 };
 
+// RaceBox UART service. TX only notifies (in RaceBox mode). RX takes the RaceBox protocol's commands
+// (recording settings of the models with memory, ...): accepted and ignored, there is nothing to answer them with.
+static int onUartAccess(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*) {
+  return ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR ? 0 : BLE_ATT_ERR_UNLIKELY;
+}
+
+static const ble_gatt_chr_def kUartChrs[] = {
+    {.uuid = &kUartRx.u, .access_cb = onUartAccess, .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP},
+    {.uuid = &kUartTx.u, .access_cb = onUartAccess, .flags = BLE_GATT_CHR_F_NOTIFY, .val_handle = &uartTxHandle},
+    {},
+};
+
+static const ble_gatt_svc_def kUartSvcs[] = {
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &kUartService.u, .characteristics = kUartChrs},
+    {},
+};
+
 static int onConfigGapEvent(ble_gap_event* ev, void*);
 
 static void startConfigAdvertising() {
@@ -742,6 +864,21 @@ static void startConfigAdvertising() {
   if (rc != 0) ESP_LOGE(TAG, "Config advertising failed: %d", rc);
 }
 
+static bool setRaceBoxMode(bool on) {
+  const bool saved = radioSave("rbx", on);
+  static SemaphoreHandle_t lock = xSemaphoreCreateMutex();  // called from the BLE host, console and display tasks
+  xSemaphoreTake(lock, portMAX_DELAY);
+  raceboxOn = on;
+  if (ble_hs_synced()) {  // before that: onBleSync() starts with the right name
+    ble_svc_gap_device_name_set(on ? raceboxName : deviceName);
+    ble_gap_adv_stop();  // the name is in the scan response: advertise again with the new one
+    startConfigAdvertising();
+  }
+  xSemaphoreGive(lock);
+  ESP_LOGI(TAG, "RaceBox mode %s, advertised as \"%s\"", on ? "on" : "off", on ? raceboxName : deviceName);
+  return saved;
+}
+
 static void closeConfigWindow(void*) {
   configWindowOpen = false;
   ble_gap_adv_stop();
@@ -756,7 +893,8 @@ static int onConfigGapEvent(ble_gap_event* ev, void*) {
         bleClientAdd(ev->connect.conn_handle);
         ESP_LOGI(TAG, "Config client connected (%d of %d)", bleClientsConnected(), CONFIG_BT_NIMBLE_MAX_CONNECTIONS);
         // Ask the client to pair right away; macOS does not start pairing on its
-        // own when a read fails with "insufficient encryption".
+        // own when a read fails with "insufficient encryption". (A RaceBox client is asked too: it is not
+        // known yet which kind this is. The UART service works whether it pairs or not.)
         ble_gap_security_initiate(ev->connect.conn_handle);
       }
       startConfigAdvertising();  // advertising stops on a connection: go on while there is room for another client
@@ -765,6 +903,15 @@ static int onConfigGapEvent(ble_gap_event* ev, void*) {
       bleClientRemove(ev->disconnect.conn.conn_handle);
       ESP_LOGI(TAG, "Config client disconnected, reason=0x%x (%d left)", ev->disconnect.reason, bleClientsConnected());
       startConfigAdvertising();
+      break;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+      // Also sent with cur_notify 0 when the client disconnects
+      if (ev->subscribe.attr_handle == uartTxHandle) {
+        bleClientSetRaceBox(ev->subscribe.conn_handle, ev->subscribe.cur_notify);
+        ESP_LOGI(TAG, "RaceBox client (conn %d) %s, MTU %d (%d getting messages)", ev->subscribe.conn_handle,
+                 ev->subscribe.cur_notify ? "subscribed" : "unsubscribed", ble_att_mtu(ev->subscribe.conn_handle),
+                 raceboxClients.load());
+      }
       break;
     case BLE_GAP_EVENT_ENC_CHANGE:
       ESP_LOGI(TAG, "Config link encryption (conn %d): %s (status %d)", ev->enc_change.conn_handle,
@@ -791,7 +938,7 @@ static int onConfigGapEvent(ble_gap_event* ev, void*) {
 static void onBleSync() {
   ESP_ERROR_CHECK(ble_hs_util_ensure_addr(0));
   ESP_ERROR_CHECK(ble_hs_id_infer_auto(0, &ownAddrType));
-  ble_svc_gap_device_name_set(deviceName);
+  ble_svc_gap_device_name_set(raceboxOn ? raceboxName : deviceName);
   startConfigAdvertising();
 }
 
@@ -815,6 +962,10 @@ static void initBle() {
   ble_svc_gatt_init();
   ESP_ERROR_CHECK(ble_gatts_count_cfg(kConfigSvcs));
   ESP_ERROR_CHECK(ble_gatts_add_svcs(kConfigSvcs));
+  ESP_ERROR_CHECK(ble_gatts_count_cfg(kUartSvcs));
+  ESP_ERROR_CHECK(ble_gatts_add_svcs(kUartSvcs));
+  raceboxOn = raceboxSaved();
+  if (raceboxOn) ESP_LOGI(TAG, "RaceBox mode: advertised as \"%s\"", raceboxName);
   nimble_port_freertos_init(bleHostTask);
 
   const esp_timer_create_args_t window = {.callback = closeConfigWindow, .name = "config_window"};
@@ -851,6 +1002,9 @@ static void publishStatus(const record::Record* r) {
   ds.magCalResult = magCalResult;
   ds.magCalResultAtUs = magCalResultAtUs;
   ds.bleClients = bleClients;
+  ds.raceboxOn = raceboxOn;
+  ds.raceboxClients = ds.raceboxOn ? raceboxClients.load() : 0;
+  memcpy(ds.bleName, ds.raceboxOn ? raceboxName : deviceName, ds.raceboxOn ? sizeof(raceboxName) : sizeof(deviceName));
   ds.wifiConfigured = wifiCount > 0;
   ds.apOn = radioApOn;
   ds.staOn = radioStaOn;
@@ -953,6 +1107,7 @@ static void emitRecord(const gnss::Pvt* pvt) {
   static uint32_t seq = 0;
   records++;
   sdlog::write(r);
+  notifyRaceBox(r);
   publishStatus(&r);
 
   static char json[record::kMaxUdpPayload + 1];
@@ -1099,7 +1254,7 @@ static void sendStatus() {
       "\"gnss\":{\"configured\":%s,\"baud\":%lu,\"pvt\":%lu,\"checksum_errors\":%lu,\"other\":%lu,\"bytes\":%lu},"
       "\"imu\":%s,\"mag\":%s,\"mag_cal\":%s,\"baro\":%s,\"rec\":%d,\"log\":\"%s\",\"udp_errors\":%lu,"
       "\"wifi_configured\":%s,\"wifi_rssi\":%d,\"ip\":\"" IPSTR "\",\"free_heap\":%lu,\"battery\":%s,"
-      "\"boot\":%lu,\"reset\":\"%s\",\"i2c_resets\":%lu}",
+      "\"boot\":%lu,\"reset\":\"%s\",\"i2c_resets\":%lu,\"racebox_clients\":%d,\"racebox_dropped\":%lu}",
       static_cast<unsigned long>(esp_timer_get_time() / 1000), static_cast<unsigned long>(records.load()),
       gs.configured ? "true" : "false", static_cast<unsigned long>(gs.baud), static_cast<unsigned long>(gs.pvt),
       static_cast<unsigned long>(gs.checksumErrors), static_cast<unsigned long>(gs.otherMsgs),
@@ -1108,7 +1263,8 @@ static void sendStatus() {
       imuStatus.bmp280 ? "true" : "false",
       static_cast<int>(sdlog::state()), sdlog::fileName(), static_cast<unsigned long>(udpErrors.load()),
       wifiCount > 0 ? "true" : "false", rssi, IP2STR(&ip.ip), static_cast<unsigned long>(esp_get_free_heap_size()),
-      bat, static_cast<unsigned long>(bootCount), resetReason, static_cast<unsigned long>(imu::busResets()));
+      bat, static_cast<unsigned long>(bootCount), resetReason, static_cast<unsigned long>(imu::busResets()),
+      raceboxClients.load(), static_cast<unsigned long>(raceboxDropped.load()));
   if (n > 0 && static_cast<size_t>(n) < sizeof(json)) sendUdp(json, n);
   ESP_LOGI(TAG, "%s", json);
 }
@@ -1142,6 +1298,8 @@ static void watchdogTask(void*) {
 //   wifi-clear                           delete all networks
 //   radio                                the AP / STA switches (JSON); radio ap=0, radio sta=1, ... to change
 //                                        them (from the next boot), reboot to restart
+//   racebox                              RaceBox mode (JSON); racebox 0 / racebox 1 to turn it off / on (at once,
+//                                        saved)
 //   mag-cal                              start the magnetometer calibration (rotate the unit in every
 //                                        direction), mag-cal-done to finish it
 //   mag-clear                            forget the magnetometer calibration
@@ -1204,6 +1362,16 @@ static void handleCommand(char* line) {
     } else {
       printf(radioSave(cmd[0] == 'a' ? "ap" : "sta", v[0] == '1') ? "OK saved; takes effect after reboot\n"
                                                                   : "ERR NVS write failed\n");
+    }
+  } else if (strcmp(line, "racebox") == 0) {
+    char json[96];
+    if (raceboxJson(json, sizeof(json))) printf("%s\n", json);
+  } else if (!strncmp(line, "racebox ", 8)) {
+    const char* v = line + 8;
+    if (strcmp(v, "0") && strcmp(v, "1")) {
+      printf("ERR usage: racebox 0|1\n");
+    } else {
+      printf(setRaceBoxMode(v[0] == '1') ? "OK\n" : "ERR applied but not saved (NVS write failed)\n");
     }
   } else if (!strncmp(line, "backlight", 9) && (!line[9] || line[9] == ' ')) {
     const char* v = line[9] ? line + 10 : "";
@@ -1289,6 +1457,9 @@ extern "C" void app_main() {
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_BT);
   snprintf(deviceName, sizeof(deviceName), "logbo-%02X%02X", mac[4], mac[5]);
+  // A RaceBox Mini's name ends with its 10-digit serial number (they start with 1): ours is made from the address
+  const uint32_t low = static_cast<uint32_t>(mac[2]) << 24 | mac[3] << 16 | mac[4] << 8 | mac[5];
+  snprintf(raceboxName, sizeof(raceboxName), "RaceBox Mini 1%09lu", static_cast<unsigned long>(low % 1000000000));
 
   esp_err_t err = nvs_flash_init();
   if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -1335,6 +1506,8 @@ void logger::onMagCalFinish() {
 }
 
 void logger::onMagCalCancel() { imu::magCalCancel(); }
+
+void logger::onRaceBoxToggle() { setRaceBoxMode(!raceboxOn); }
 
 void logger::onLongPress() {
   if (sdlog::state() == sdlog::State::Rec) {
