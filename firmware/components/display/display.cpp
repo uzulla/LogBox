@@ -8,10 +8,10 @@
 // Buttons: A (left) / C (right) switch pages (held 0.8 s: backlight darker / brighter, repeating while held),
 // B (middle) held for 1.5 s stops / starts the SD recording;
 // a short press of B on the G page resets the peak values, on the STATUS page it starts the magnetometer
-// calibration (a page of its own until it ends: B finishes, A / C cancel), on the BLE page it turns RaceBox mode
+// calibration (a page of its own until it ends: B finishes, A / C cancel), on the BLE page it turns BLE stream mode
 // on / off.
 //
-// Pages: 0 speed + G, 1 G circle, 2 status, 3 GNSS details (satellites in the sky), 4 BLE (RaceBox mode).
+// Pages: 0 speed + G, 1 G circle, 2 status, 3 GNSS details (satellites in the sky), 4 BLE (stream mode).
 
 #include "logger_status.h"
 
@@ -257,8 +257,8 @@ void drawTopBar(const Status& s, int64_t now) {
 
   const int bars = !s.wifiUp ? 0 : s.rssi > -55 ? 4 : s.rssi > -65 ? 3 : s.rssi > -75 ? 2 : 1;
   drawSignal(190, 4, bars, s.wifiUp ? kGreen : s.apClients ? kCyan : kDim);
-  // Only while a client is connected: RB = one is getting the records as RaceBox messages
-  if (s.raceboxClients) text(208, 11, "RB", 1, kGreen);
+  // Only while a client is connected: ST = one is getting the records (BLE stream mode)
+  if (s.streamClients) text(208, 11, "ST", 1, kGreen);
   else if (s.bleClients) text(208, 11, "BT", 1, kCyan);
   if (s.batteryValid) drawBattery(226, 5, s);
 
@@ -289,7 +289,7 @@ void drawButtonBar(const Status& s) {
   }
   if (page == 1) textCenter(160, H - 22, "PRESS: RESET PEAK", 1, kDim);
   if (page == 2) textCenter(160, H - 22, "PRESS: MAG CAL", 1, kDim);
-  if (page == 4) textCenter(160, H - 22, s.raceboxOn ? "PRESS: RACEBOX MODE OFF" : "PRESS: RACEBOX MODE ON", 1, kDim);
+  if (page == 4) textCenter(160, H - 22, s.streamOn ? "PRESS: STREAM MODE OFF" : "PRESS: STREAM MODE ON", 1, kDim);
   for (int i = 0; i < kPages; i++) fillRect(4 + i * 8, H - 9, 5, 5, i == page ? kCyan : kTrack);
   textRight(W - 4, H - 11, kNames[page], 1, kDim);
 }
@@ -501,23 +501,23 @@ void drawStatusPage(const Status& s, int64_t now, int rate) {
 }
 
 // ---------------------------------------------------------------------------
-// Page 4: BLE. RaceBox mode (B turns it on / off), the advertised name, the clients
+// Page 4: BLE. Stream mode (B turns it on / off), the advertised name, the clients
 
 void drawBlePage(const Status& s) {
   char b[48];
-  text(6, 30, "RACEBOX MODE", 2, kDim);
-  text(6, 52, s.raceboxOn ? "ON" : "OFF", 5, s.raceboxOn ? kGreen : kGray);
+  text(6, 30, "BLE STREAM MODE", 2, kDim);
+  text(6, 52, s.streamOn ? "ON" : "OFF", 5, s.streamOn ? kGreen : kGray);
   text(6, 104, "NAME", 2, kDim);
   text(6, 122, s.bleName, 2, kWhite);
   text(6, 148, "CLIENTS", 2, kDim);
-  if (s.raceboxOn) {
-    snprintf(b, sizeof(b), "%d  RACEBOX DATA %d", s.bleClients, s.raceboxClients);
-    text(6, 166, b, 2, s.raceboxClients ? kGreen : s.bleClients ? kWhite : kDim);
+  if (s.streamOn) {
+    snprintf(b, sizeof(b), "%d  STREAMING TO %d", s.bleClients, s.streamClients);
+    text(6, 166, b, 2, s.streamClients ? kGreen : s.bleClients ? kWhite : kDim);
   } else {
     snprintf(b, sizeof(b), "%d", s.bleClients);
     text(6, 166, b, 2, s.bleClients ? kWhite : kDim);
   }
-  text(6, 194, s.raceboxOn ? "SENDS EVERY RECORD TO RACEBOX RECEIVERS" : "CONFIG ONLY (WEB PAGE / BLE-CONFIG)", 1,
+  text(6, 194, s.streamOn ? "SENDS EVERY RECORD OVER BLE" : "CONFIG ONLY (WEB PAGE / BLE-CONFIG)", 1,
        kDim);
 }
 
@@ -837,7 +837,7 @@ void magCalEnd(bool finish, int64_t now) {
 
 // A / C: previous / next page on release; held 0.8 s: backlight darker / brighter (again every 0.5 s while
 // held, saved once both are released). B held 1.5 s: SD stop / start; B short on the G page: reset peaks, on
-// the STATUS page: magnetometer calibration, on the BLE page: RaceBox mode on / off.
+// the STATUS page: magnetometer calibration, on the BLE page: BLE stream mode on / off.
 constexpr int64_t kBlHoldUs = 800000, kBlRepeatUs = 500000;
 struct PageButton {
   gpio_num_t pin;
@@ -903,7 +903,7 @@ void pollButtons(int64_t now) {
         magCollecting = true;
         magStartAt = magLocalAt = now;
       } else if (page == 4) {
-        onRaceBoxToggle();
+        onStreamToggle();
       }
     }
     downAt = 0;

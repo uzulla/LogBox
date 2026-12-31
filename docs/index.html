@@ -106,14 +106,14 @@
 </section>
 
 <section>
-  <h2>RaceBox モード</h2>
-  <p class="hint">オンにすると、BLE で RaceBox Mini のように見え、RaceBox 用の受信機(esp32-racebox のブリッジなど)へ毎回の記録を送ります。BLE の名前が <span id="rbx_name">RaceBox Mini …</span> に変わります(このページからはそのまま接続できます)。保存するとすぐ切り替わり、次の起動からも同じです。本体の BLE ページ(B ボタン)でも切り替えられます。</p>
+  <h2>BLE ストリームモード</h2>
+  <p class="hint">オンにすると、毎回の記録(位置・速度・G など)を BLE でも送ります(対応する受信機向け)。BLE の名前が <span id="stream_name">Logbox-Gps-Stream</span> に変わります(このページからはそのまま接続できます)。保存するとすぐ切り替わり、次の起動からも同じです。本体の BLE ページ(B ボタン)でも切り替えられます。</p>
   <div class="row">
-    <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--fg)"><input type="checkbox" id="rbx_on"> RaceBox Mini として送信する</label>
+    <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--fg)"><input type="checkbox" id="stream_on"> BLE で記録を送信する</label>
   </div>
   <div class="row" style="margin-top:10px">
-    <button id="rbx_save" class="primary" disabled>保存</button>
-    <span id="rbx_msg" class="muted"></span>
+    <button id="stream_save" class="primary" disabled>保存</button>
+    <span id="stream_msg" class="muted"></span>
   </div>
 </section>
 
@@ -165,7 +165,7 @@
 const SVC    = '9b3c0001-4e5f-4a2b-8c6d-2f1e0a7b5c3d';
 const STATUS = '9b3c0002-4e5f-4a2b-8c6d-2f1e0a7b5c3d'; // read: JSON
 const WIFI   = '9b3c0003-4e5f-4a2b-8c6d-2f1e0a7b5c3d'; // read: 登録一覧 JSON / write: "ssid=..&pass=..&prio=.." か "ssid=..&del=1"
-const CTRL   = '9b3c0004-4e5f-4a2b-8c6d-2f1e0a7b5c3d'; // read: {"magcal":..,"radio":..,"racebox":..} / write: コマンド
+const CTRL   = '9b3c0004-4e5f-4a2b-8c6d-2f1e0a7b5c3d'; // read: {"magcal":..,"radio":..,"stream":..} / write: コマンド
 
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -179,7 +179,7 @@ function gatt(fn) { const p = busy.then(fn, fn); busy = p.catch(() => {}); retur
 const readJson = c => gatt(async () => JSON.parse(dec.decode(await c.readValue())));
 const write = (c, text) => gatt(() => c.writeValueWithResponse(enc.encode(text)));
 
-const CONTROLS = ['disconnect', 'refresh', 'rec_start', 'rec_stop', 'setwifi', 'clearwifi', 'radio_save', 'rbx_save', 'mag_start', 'mag_done', 'mag_cancel', 'mag_clear', 'reboot'];
+const CONTROLS = ['disconnect', 'refresh', 'rec_start', 'rec_stop', 'setwifi', 'clearwifi', 'radio_save', 'stream_save', 'mag_start', 'mag_done', 'mag_cancel', 'mag_clear', 'reboot'];
 function setConnected(on) {
   for (const id of CONTROLS) $(id).disabled = !on;
   // 明るさは、この接続で現在値を読めてから有効にする(refreshBacklight)
@@ -206,13 +206,13 @@ $('connect').onclick = async () => {
     ch.wifi = await svc.getCharacteristic(WIFI);
     try { ch.ctrl = await svc.getCharacteristic(CTRL); } catch (e) { ch.ctrl = null; log('このファームウェアには操作用の characteristic がありません(状態と Wi-Fi だけ使えます)'); }
     setConnected(true);
-    for (const id of ['rec_start', 'rec_stop', 'clearwifi', 'radio_save', 'rbx_save', 'mag_start', 'mag_done', 'mag_cancel', 'mag_clear', 'reboot']) $(id).disabled = !ch.ctrl;
+    for (const id of ['rec_start', 'rec_stop', 'clearwifi', 'radio_save', 'stream_save', 'mag_start', 'mag_done', 'mag_cancel', 'mag_clear', 'reboot']) $(id).disabled = !ch.ctrl;
     log('接続しました');
     if (!await waitForPairing()) return;
     await tick();
     await refreshWifi().catch(e => log(`接続先の一覧を読めません(古いファームウェア?): ${e.message}`));
     if (ch.ctrl) await refreshRadio().catch(e => log(`無線設定を読めません: ${e.message}`));
-    if (ch.ctrl) await refreshRaceBox().catch(e => log(`RaceBox モードの設定を読めません: ${e.message}`));
+    if (ch.ctrl) await refreshStream().catch(e => log(`BLE ストリームモードの設定を読めません: ${e.message}`));
     if (ch.ctrl) await refreshBacklight().catch(e => log(`画面の明るさを読めません: ${e.message}`));
     else $('bl_msg').textContent = 'このファームウェアは明るさの設定に対応していません';
   } catch (e) {
@@ -272,7 +272,7 @@ $('refresh').onclick = async () => {
   await tick();
   try { await refreshWifi(); wifiListStale = false; } catch (e) { log(`接続先の一覧を読めません: ${e.message}`); }
   if (ch.ctrl) await refreshRadio().catch(e => log(`無線設定を読めません: ${e.message}`));
-  if (ch.ctrl) await refreshRaceBox().catch(e => log(`RaceBox モードの設定を読めません: ${e.message}`));
+  if (ch.ctrl) await refreshStream().catch(e => log(`BLE ストリームモードの設定を読めません: ${e.message}`));
   if (ch.ctrl) await refreshBacklight().catch(e => log(`画面の明るさを読めません: ${e.message}`));
 };
 let wifiListStale = false; // 保存後に一覧を読み直せなかった(「更新」で読み直すまで警告を残す)
@@ -447,23 +447,23 @@ $('radio_save').onclick = async () => {
   }
 };
 
-// ---- RaceBox モード ----
-async function refreshRaceBox() {
-  const r = (await readJson(ch.ctrl)).racebox;
-  if (!r) { $('rbx_msg').textContent = 'このファームウェアは RaceBox モードに対応していません'; $('rbx_save').disabled = true; return; }
-  $('rbx_on').checked = r.on;
-  $('rbx_name').textContent = r.name;
-  $('rbx_msg').textContent = r.on ? `現在: オン(受信中のクライアント ${r.clients})` : '現在: オフ';
+// ---- BLE ストリームモード ----
+async function refreshStream() {
+  const r = (await readJson(ch.ctrl)).stream;
+  if (!r) { $('stream_msg').textContent = 'このファームウェアは BLE ストリームモードに対応していません'; $('stream_save').disabled = true; return; }
+  $('stream_on').checked = r.on;
+  $('stream_name').textContent = r.name;
+  $('stream_msg').textContent = r.on ? `現在: オン(受信中のクライアント ${r.clients})` : '現在: オフ';
 }
-$('rbx_save').onclick = async () => {
-  const on = $('rbx_on').checked ? 1 : 0;
+$('stream_save').onclick = async () => {
+  const on = $('stream_on').checked ? 1 : 0;
   try {
-    await write(ch.ctrl, `rbx=${on}`);
-    log(`RaceBox モード: ${on ? 'オン' : 'オフ'}`);
-    await refreshRaceBox();
+    await write(ch.ctrl, `stream=${on}`);
+    log(`BLE ストリームモード: ${on ? 'オン' : 'オフ'}`);
+    await refreshStream();
   } catch (e) {
-    log(`RaceBox モードの保存に失敗: ${e.message}`);
-    $('rbx_msg').textContent = `失敗: ${e.message}(「更新」で本体の値を読み直してください)`;
+    log(`BLE ストリームモードの保存に失敗: ${e.message}`);
+    $('stream_msg').textContent = `失敗: ${e.message}(「更新」で本体の値を読み直してください)`;
   }
 };
 

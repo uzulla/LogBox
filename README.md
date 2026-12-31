@@ -36,7 +36,7 @@ no battery icon is shown.
 | `record` | one record = NAV-PVT + IMU mean over the epoch; CSV row and UDP JSON formatting (host-tested) |
 | `sdlog` | writes the records to `log_<session>_<seq>_<part>.csv` on the card (a new part every 5 minutes) |
 | `display` | LCD UI and buttons |
-| `main` | wiring, Wi-Fi (STA + soft AP), UDP, BLE config service, RaceBox mode (BLE), serial console |
+| `main` | wiring, Wi-Fi (STA + soft AP), UDP, BLE config service, BLE stream mode, serial console |
 
 While the GNSS is silent (no message for 1 s) records are still made at the configured rate, IMU only (fix 0, empty UTC).
 
@@ -49,7 +49,7 @@ mise run fw:ap          # soft-AP SSID / password of the last build
 
 ### Screen and buttons
 
-- A / C: previous / next page. Pages (the last one, **BLE**, is described under RaceBox mode below): **SPEED** (km/h, total horizontal G bar), **G** (G circle with a 2 s trail and peaks;
+- A / C: previous / next page. Pages (the last one, **BLE**, is described under BLE stream mode below): **SPEED** (km/h, total horizontal G bar), **G** (G circle with a 2 s trail and peaks;
   short press B resets the peaks), **STATUS** (GNSS fix / satellites / rate, position, accel, baro, mag and its
   calibration, SD, Wi-Fi; short press B starts the magnetometer calibration, below), **GNSS** (position, altitude,
   speed, course, date / time, HDOP / PDOP, accuracy, update rate, and a sky plot of the satellites: filled = used in
@@ -58,7 +58,7 @@ mise run fw:ap          # soft-AP SSID / password of the last build
   (画面の明るさ), `ctrl bl=1..5` and the serial console (`backlight 1-5`).
 - **Hold B for 1.5 s** to stop recording: the top bar shows `SAVING` then `SAFE`; only then pull the card. Holding B again
   (from `SAFE`, `SD ERR` or `NO SD` after inserting a card) records to the next file.
-- Top bar: SD state (blinking dot while recording), GNSS fix and satellites, Wi-Fi bars (`RB` while a client gets RaceBox messages, else `BT` while the BLE config
+- Top bar: SD state (blinking dot while recording), GNSS fix and satellites, Wi-Fi bars (`ST` while a client gets the BLE stream, else `BT` while the BLE config
   window is open), time (JST, from GNSS).
 - The G values need a reference for gravity: they appear after the unit has been still for about a second. Lateral is
   the screen's left-right axis (BMI270 -X), longitudinal is perpendicular to it in the horizontal plane. They show the G
@@ -154,7 +154,7 @@ uv run tools/ble-config.py status      # GNSS, SD state / file, configured SSID,
 uv run tools/ble-config.py wifi-set    # prompts for SSID / password / priority; adds or updates a network
 uv run tools/ble-config.py wifi-list   # the networks
 uv run tools/ble-config.py wifi-del HomeAP
-uv run tools/ble-config.py mag         # magnetometer calibration state, the AP / STA switches, RaceBox mode
+uv run tools/ble-config.py mag         # magnetometer calibration state, the AP / STA switches, BLE stream mode
 uv run tools/ble-config.py ctrl rec=0  # a command (see the ctrl characteristic below)
 ```
 
@@ -163,39 +163,38 @@ uv run tools/ble-config.py ctrl rec=0  # a command (see the ctrl characteristic 
 | service | `9b3c0001-4e5f-4a2b-8c6d-2f1e0a7b5c3d` | |
 | status | `9b3c0002-…` | read: `{"device":"logbo-CD0E","uptime_s":120,"free_heap":45000,"gnss":{"configured":true,"messages":1234,"baud":115200,"fix":3,"sats":14},"rec":"rec","log":"log_0012_01_001.csv","records":3000,"imu":true,"mag":true,"baro":true,"wifi_ssid":"…","wifi_connected":true,"wifi_networks":2,"ip":"192.168.11.38","rssi":-40,"ap_ssid":"LOGBO-XXXXXX","ap_clients":0}` (`rec`: off / rec / saving / safe / failed; `fix` 0 when no fix or no GNSS for 2 s; `wifi_ssid`: the network being tried or joined, `wifi_networks`: how many are saved) |
 | wifi | `9b3c0003-…` | read: `{"networks":[{"ssid":"HomeAP","prio":10,"secured":true},...],"total":3,"next":null,"gen":7}` (no passwords), in pages that fit the 512-byte attribute limit: when `next` is a number, write `list=<next>&gen=<gen>` and read again. Each client has its own position. `gen` changes with every change of the list: a request with an old `gen` is refused (ATT error 0x83) and a later page with a different `gen` means start over from `list=0`. write with response: `ssid=HomeAP&pass=secret&prio=10` (URL-encoded; adds, or updates the same SSID; `pass` may be left out for an open network) or `ssid=HomeAP&del=1`; the older `<ssid>\t<password>` adds with priority 0. Refused with ATT error 0x80 (invalid: SSID 1–32 bytes, password ≤ 64), 0x81 (8 networks already), 0x82 (no such network) |
-| ctrl | `9b3c0004-…` | read: `{"magcal":{…},"radio":{"ap":true,"sta":true,"active":{"ap":true,"sta":true}},"backlight":{"level":5,"levels":5},"racebox":{"on":true,"name":"RaceBox Mini 1123456789","clients":1}}` (radio: saved switches, and those of this boot; racebox: the mode, the name in RaceBox mode, clients getting the messages), magcal = `{"calibrated":true,"field":34.4,"collecting":false,"session":3,"samples":0,"coverage":[0.00,0.00,0.00],"complete":false,"result":1}` (`result` 0 none yet, 1 ok, 2 too short, 3 not rotated, 4 bad fit, 5 not running, 6 not saved). write with response, one command: `rec=1` / `rec=0` (as holding B), `mag=start` / `mag=done` / `mag=cancel` / `mag=clear`, `wifi=clear` (all networks), `ap=0` / `ap=1` / `sta=0` / `sta=1` (next boot), `rbx=0` / `rbx=1` (RaceBox mode, at once), `bl=1`..`bl=5` (backlight), `reboot=1`; an unknown command or a failed `mag=done` gets ATT error 0x13 |
+| ctrl | `9b3c0004-…` | read: `{"magcal":{…},"radio":{"ap":true,"sta":true,"active":{"ap":true,"sta":true}},"backlight":{"level":5,"levels":5},"stream":{"on":true,"name":"Logbox-Gps-Stream","clients":1}}` (radio: saved switches, and those of this boot; stream: BLE stream mode, the name advertised in it, clients getting the messages), magcal = `{"calibrated":true,"field":34.4,"collecting":false,"session":3,"samples":0,"coverage":[0.00,0.00,0.00],"complete":false,"result":1}` (`result` 0 none yet, 1 ok, 2 too short, 3 not rotated, 4 bad fit, 5 not running, 6 not saved). write with response, one command: `rec=1` / `rec=0` (as holding B), `mag=start` / `mag=done` / `mag=cancel` / `mag=clear`, `wifi=clear` (all networks), `ap=0` / `ap=1` / `sta=0` / `sta=1` (next boot), `stream=0` / `stream=1` (BLE stream mode, at once), `bl=1`..`bl=5` (backlight), `reboot=1`; an unknown command or a failed `mag=done` gets ATT error 0x13 |
 
-### RaceBox mode (BLE)
+### BLE stream mode
 
-Off by default. Turned on, the logger looks like a RaceBox Mini over BLE, so a receiver written for one gets logbo's
-records instead: [esp32-racebox](https://github.com/uzulla/esp32-racebox-bridge)'s bridge (it connects to the first
-device whose name starts with `RaceBox `) then logs / relays / shows them unchanged.
+Off by default. Turned on, every record is also sent over BLE, in the data format of the RaceBox BLE protocol, so
+a receiver that reads that protocol can take logbo's records: [esp32-racebox](https://github.com/uzulla/esp32-racebox-bridge)'s
+bridge then logs / relays / shows them unchanged, **once it accepts the name `Logbox-Gps-Stream`** (it only connects
+to names starting with `RaceBox `; logbo is not a RaceBox and does not use that name).
 
 - On the unit: the **BLE** page (after GNSS) shows the mode, the advertised name and the clients; a short press of
   B there turns the mode on / off.
-- `uv run tools/ble-config.py ctrl rbx=1` (`rbx=0`: off), the Web page (RaceBox モード), or `racebox 1` on the
-  serial console.
+- `uv run tools/ble-config.py ctrl stream=1` (`stream=0`: off), the Web page (BLE ストリームモード), or `stream 1`
+  on the serial console.
 
 It takes effect at once (no reboot; clients already connected stay) and is saved (NVS).
 
-- The advertised name becomes `RaceBox Mini 1XXXXXXXXX` (10 digits made from the Bluetooth address; shown on the
-  BLE page, by `racebox` on the console, in the ctrl read and on the Web page) instead of `logbo-XXXX`. The config service stays
-  and its UUID stays in the advertisement, so the Web page and `ble-config.py` connect as before (`--name` has to be
-  the new name). The UDP `device` stays `logbo-XXXX`.
-- The Nordic UART service of the RaceBox (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`) is always there, silent while the
-  mode is off. In RaceBox mode a client that subscribes to TX (`6E400003-…`) gets every record (25/s) as a RaceBox Data Message (UBX frame, class 0xFF id 0x01, 80-byte
-  payload, 88 bytes in all), in one notification if its MTU allows, else cut into pieces of MTU − 3 bytes. Writes to
-  RX (`6E400002-…`) are accepted and ignored. No encryption is needed for it (the logger still asks every client to
-  pair, for the config service). It shares the 3 connections with the config clients.
+- The advertised name becomes `Logbox-Gps-Stream` instead of `logbo-XXXX`. The config service stays and its UUID
+  stays in the advertisement, so the Web page and `ble-config.py` connect as before (`--name` has to be the new
+  name). The UDP `device` stays `logbo-XXXX`.
+- The Nordic UART service (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`) is always there, silent while the mode is off.
+  With the mode on a client that subscribes to TX (`6E400003-…`) gets every record (25/s) as one data message (UBX
+  frame, class 0xFF id 0x01, 80-byte payload, 88 bytes in all), in one notification if its MTU allows, else cut
+  into pieces of MTU − 3 bytes. Writes to RX (`6E400002-…`) are accepted and ignored. No encryption is needed for
+  it (the logger still asks every client to pair, for the config service). It shares the 3 connections with the
+  config clients.
 - The values are those of the UDP `racebox` JSON: position, speed, heading, accuracies, time and flags from
   NAV-PVT ("valid heading" as `heading_valid`); G and rotation rate in the car's axes. Where the JSON has `null` the
   message has no such thing: G / rotation are 0 until the unit has stood still once, the battery is 0 % without a
   battery source, and a record without GNSS has fix 0 with the "invalid lat/lon" flag. Rotation rates are clipped to
   ±327.67 deg/s (the message's range).
-- A message NimBLE cannot take at once (a link too slow for 25/s) is dropped, not queued: `racebox_dropped` in the UDP
-  status counts them, `racebox_clients` the clients subscribed.
-- With a real RaceBox switched on nearby, the bridge takes whichever it sees first: set the bridge's name
-  filter (`RACEBOX_NAME_FILTER` in its menuconfig, e.g. the 10 digits) to pin one.
+- A message NimBLE cannot take at once (a link too slow for 25/s) is dropped, not queued: `stream_dropped` in the UDP
+  status counts them, `stream_clients` the clients subscribed.
 
 If the macOS pairing dialog shows an old device name after the firmware renamed the device:
 macOS records the device in `/Library/Bluetooth/com.apple.MobileBluetooth.ledevices.paired.db`
@@ -245,7 +244,7 @@ logbo's extras follow `gyro_dps`.
   `g_sensor` / `mag_ut` / `press_hpa` are `null` when the sensor is missing.
 - `seq` increments per datagram and restarts from 0 on reboot; gaps mean lost datagrams.
 
-`type: "status"`: once per second (GNSS link counters, sensors, SD state, Wi-Fi RSSI, free heap, RaceBox clients).
+`type: "status"`: once per second (GNSS link counters, sensors, SD state, Wi-Fi RSSI, free heap, BLE stream clients).
 
 ## Client (`client/`)
 
