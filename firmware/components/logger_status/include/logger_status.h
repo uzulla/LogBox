@@ -8,7 +8,10 @@ namespace logger {
 
 struct Status {
   // Links
-  int bleClients;        // BLE config clients connected now
+  int bleClients;        // BLE clients connected now (config and stream)
+  bool streamOn;         // BLE stream mode: every record is also sent over BLE
+  int streamClients;     // clients getting the records over BLE now
+  char bleName[32];      // the advertised name: "logbo-XXXX", or "Logbox-Gps-Stream" in BLE stream mode
   bool batteryValid;     // a battery source (battery base or IP5306 with I2C); false: show nothing
   uint8_t batteryLevel;  // 0..100 % (see imu::Battery)
   bool batteryCharging, batteryFull;
@@ -81,6 +84,9 @@ bool displaySetBacklight(int level);
 // Implemented by the logger, called by the display on a long press: stops the SD recording and makes the
 // card safe to remove; otherwise tries to start recording (after SAFE, SD ERR, or a card inserted late).
 void onLongPress();
+
+// Implemented by the logger, called by the display (B on the BLE page): BLE stream mode on / off.
+void onStreamToggle();
 
 // Implemented by the logger, called by the display: start collecting for the magnetometer calibration,
 // finish it (fit, apply, save; the result shows up in Status::magCalResult), or cancel it.

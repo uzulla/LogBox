@@ -44,6 +44,16 @@ size_t csvRow(const Record& r, int64_t startUs, char* buf, size_t size);
 // did not fit.
 size_t toJson(const Record& r, uint32_t seq, const char* device, char* buf, size_t size);
 
+// One RaceBox Data Message (RaceBox BLE protocol: a UBX frame, class 0xFF id 0x01, 80-byte payload), as a
+// RaceBox Mini sends on its UART TX characteristic, so the record can be notified to clients written for one
+// (esp32-racebox's bridge). The values are those of the JSON above; where the JSON has null the message has
+// no way to say so: g / gyro are 0 until the car's axes are known, the battery is 0 % without a battery
+// source, and an IMU-only record (no GNSS message) is all zero with the "invalid lat/lon" flag set.
+// Returns kRaceBoxFrameLen, 0 if it did not fit.
+constexpr uint8_t kRaceBoxClass = 0xFF, kRaceBoxDataId = 0x01;
+constexpr size_t kRaceBoxPayloadLen = 80, kRaceBoxFrameLen = kRaceBoxPayloadLen + 8;
+size_t toRaceBox(const Record& r, uint8_t* buf, size_t size);
+
 // Copies s into out escaping it for a JSON string (each input byte takes at most 6 output bytes).
 void jsonEscape(const char* s, char* out, size_t size);
 

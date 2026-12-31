@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "record.h"
+#include "ubx.h"
 #include "unity.h"
 
 namespace {
@@ -187,6 +188,108 @@ void test_json_fits_and_fields() {
   TEST_ASSERT_GREATER_THAN(0, wn);
 }
 
+// The frame a RaceBox Mini would send: offsets as in the RaceBox BLE protocol (and esp32-racebox's decodeData()).
+void test_racebox_frame() {
+  record::Record r = sample();
+  gnss::Pvt& p = r.pvt;
+  p.iTOW = 118'286'240, p.tAcc = 25, p.flags2 = 0xE0, p.height = 79'761, p.vAcc = 1'836, p.pDOP = 120;
+  r.carValid = true;
+  r.carG[0] = -0.3f, r.carG[1] = 0.25f, r.carG[2] = 0.98f;
+  r.carGyro[0] = 1.0f, r.carGyro[1] = 2.0f, r.carGyro[2] = -15.5f;
+  r.battery.valid = true, r.battery.level = 89, r.battery.charging = true;
+  uint8_t buf[record::kRaceBoxFrameLen];
+  TEST_ASSERT_EQUAL(0, record::toRaceBox(r, buf, sizeof(buf) - 1));
+  TEST_ASSERT_EQUAL(88, record::toRaceBox(r, buf, sizeof(buf)));
+  ubx::Parser parser;
+  bool done = false;
+  for (const uint8_t b : buf) done = parser.feed(b);
+  TEST_ASSERT_TRUE(done);  // complete with the last byte, checksum good
+  TEST_ASSERT_EQUAL_HEX8(0xFF, parser.msgClass());
+  TEST_ASSERT_EQUAL_HEX8(0x01, parser.msgId());
+  TEST_ASSERT_EQUAL(80, parser.payloadLen());
+  const uint8_t* d = parser.payload();
+  const auto u16 = [&d](size_t at) { return static_cast<uint16_t>(d[at] | d[at + 1] << 8); };
+  const auto i16 = [&u16](size_t at) { return static_cast<int16_t>(u16(at)); };
+  const auto u32 = [&d](size_t at) {
+    return static_cast<uint32_t>(d[at]) | static_cast<uint32_t>(d[at + 1]) << 8 |
+           static_cast<uint32_t>(d[at + 2]) << 16 | static_cast<uint32_t>(d[at + 3]) << 24;
+  };
+  const auto i32 = [&u32](size_t at) { return static_cast<int32_t>(u32(at)); };
+  TEST_ASSERT_EQUAL_UINT32(118'286'240, u32(0));
+  TEST_ASSERT_EQUAL(2026, u16(4));
+  TEST_ASSERT_EQUAL(11, d[6]);
+  TEST_ASSERT_EQUAL(15, d[7]);
+  TEST_ASSERT_EQUAL(5, d[8]);
+  TEST_ASSERT_EQUAL(6, d[9]);
+  TEST_ASSERT_EQUAL(7, d[10]);
+  TEST_ASSERT_EQUAL_HEX8(0x07, d[11]);
+  TEST_ASSERT_EQUAL_UINT32(25, u32(12));
+  TEST_ASSERT_EQUAL(-1'000'000, i32(16));
+  TEST_ASSERT_EQUAL(3, d[20]);
+  TEST_ASSERT_EQUAL_HEX8(0x21, d[21]);  // valid fix, and valid heading: fix OK and faster than 0.5 m/s
+  TEST_ASSERT_EQUAL_HEX8(0xE0, d[22]);
+  TEST_ASSERT_EQUAL(14, d[23]);
+  TEST_ASSERT_EQUAL(1'397'671'250, i32(24));
+  TEST_ASSERT_EQUAL(356'812'360, i32(28));
+  TEST_ASSERT_EQUAL(79'761, i32(32));
+  TEST_ASSERT_EQUAL(40'500, i32(36));
+  TEST_ASSERT_EQUAL_UINT32(1'200, u32(40));
+  TEST_ASSERT_EQUAL_UINT32(1'836, u32(44));
+  TEST_ASSERT_EQUAL(27'778, i32(48));
+  TEST_ASSERT_EQUAL(9'000'000, i32(52));
+  TEST_ASSERT_EQUAL_UINT32(150, u32(56));
+  TEST_ASSERT_EQUAL_UINT32(123'000, u32(60));
+  TEST_ASSERT_EQUAL(120, u16(64));
+  TEST_ASSERT_EQUAL_HEX8(0x00, d[66]);
+  TEST_ASSERT_EQUAL_HEX8(0x80 | 89, d[67]);
+  TEST_ASSERT_EQUAL(-300, i16(68));
+  TEST_ASSERT_EQUAL(250, i16(70));
+  TEST_ASSERT_EQUAL(980, i16(72));
+  TEST_ASSERT_EQUAL(100, i16(74));
+  TEST_ASSERT_EQUAL(200, i16(76));
+  TEST_ASSERT_EQUAL(-1550, i16(78));
+
+  const auto payload = [&](const record::Record& rec) {
+    TEST_ASSERT_EQUAL(88, record::toRaceBox(rec, buf, sizeof(buf)));
+    return buf + 6;
+  };
+  // Standing still: the heading is not valid. GNSS + dead reckoning counts as 3D, time only as no fix
+  r.pvt.gSpeed = 100;
+  TEST_ASSERT_EQUAL_HEX8(0x01, payload(r)[21]);
+  r.pvt.fixType = 4;
+  TEST_ASSERT_EQUAL(3, payload(r)[20]);
+  r.pvt.fixType = 5;
+  TEST_ASSERT_EQUAL(0, payload(r)[20]);
+  TEST_ASSERT_EQUAL_HEX8(0x01, payload(r)[66]);  // no fix: no position either
+  // The receiver's own "invalid lat / lon / height" flag
+  r.pvt.fixType = 3;
+  TEST_ASSERT_EQUAL_HEX8(0x00, payload(r)[66]);
+  r.pvt.flags3 = 0x01;
+  TEST_ASSERT_EQUAL_HEX8(0x01, payload(r)[66]);
+  // What the JSON shows as null: car axes not known yet, no battery source
+  r = sample();
+  d = payload(r);
+  for (size_t at = 67; at < 80; at++) TEST_ASSERT_EQUAL(0, d[at]);
+  // Out of range and NaN
+  r.carValid = true;
+  r.carG[0] = 40.0f, r.carG[1] = NAN, r.carG[2] = -40.0f;
+  r.carGyro[0] = 2000.0f, r.carGyro[1] = -2000.0f, r.carGyro[2] = INFINITY;
+  d = payload(r);
+  TEST_ASSERT_EQUAL(32767, i16(68));
+  TEST_ASSERT_EQUAL(0, i16(70));
+  TEST_ASSERT_EQUAL(-32768, i16(72));
+  TEST_ASSERT_EQUAL(32767, i16(74));
+  TEST_ASSERT_EQUAL(-32768, i16(76));
+  TEST_ASSERT_EQUAL(0, i16(78));
+  // IMU-only record (receiver silent): no position
+  r = sample();
+  r.hasPvt = false;
+  r.pvt = {};
+  d = payload(r);
+  TEST_ASSERT_EQUAL(0, d[20]);
+  TEST_ASSERT_EQUAL_HEX8(0x01, d[66]);
+}
+
 void runRecordTests() {
   RUN_TEST(test_csv_header_keeps_racebox_columns);
   RUN_TEST(test_csv_header_fits);
@@ -194,4 +297,5 @@ void runRecordTests() {
   RUN_TEST(test_csv_row_without_gnss_and_sensors);
   RUN_TEST(test_csv_row_battery);
   RUN_TEST(test_json_fits_and_fields);
+  RUN_TEST(test_racebox_frame);
 }

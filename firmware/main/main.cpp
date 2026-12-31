@@ -34,6 +34,7 @@
 #include "host/ble_store.h"
 #include "host/util/util.h"
 #include "lwip/sockets.h"
+#include "nimble/nimble_npl.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "nvs.h"
@@ -119,16 +120,45 @@ static bool radioApOn = true, radioStaOn = true;                // this boot (se
 struct BleClient {
   uint16_t handle;
   int listStart;
+  bool stream;  // subscribed to the UART TX characteristic: gets every record (BLE stream mode)
 };
 static BleClient bleClients[CONFIG_BT_NIMBLE_MAX_CONNECTIONS];
 static std::atomic<uint32_t> wifiListGen{1};  // bumped on every change of the list (shown as "gen")
 static int bleClientCount = 0;
 static portMUX_TYPE bleClientsLock = portMUX_INITIALIZER_UNLOCKED;
+static std::atomic<int> streamClients{0};  // clients with stream set
+
+// With bleClientsLock held
+static void countStreamClients() {
+  int n = 0;
+  for (int i = 0; i < bleClientCount; i++) n += bleClients[i].stream;
+  streamClients = n;
+}
 
 static void bleClientAdd(uint16_t handle) {
   taskENTER_CRITICAL(&bleClientsLock);
-  if (bleClientCount < CONFIG_BT_NIMBLE_MAX_CONNECTIONS) bleClients[bleClientCount++] = {handle, 0};
+  if (bleClientCount < CONFIG_BT_NIMBLE_MAX_CONNECTIONS) bleClients[bleClientCount++] = {handle, 0, false};
   taskEXIT_CRITICAL(&bleClientsLock);
+}
+
+static void bleClientSetStream(uint16_t handle, bool on) {
+  taskENTER_CRITICAL(&bleClientsLock);
+  for (int i = 0; i < bleClientCount; i++) {
+    if (bleClients[i].handle == handle) bleClients[i].stream = on;
+  }
+  countStreamClients();
+  taskEXIT_CRITICAL(&bleClientsLock);
+}
+
+// Connection handles of the stream clients into out (CONFIG_BT_NIMBLE_MAX_CONNECTIONS entries); returns how many.
+static int streamClientHandles(uint16_t* out) {
+  taskENTER_CRITICAL(&bleClientsLock);
+  int n = 0;
+  for (int i = 0; i < bleClientCount; i++) {
+    if (bleClients[i].stream) out[n++] = bleClients[i].handle;
+  }
+  taskEXIT_CRITICAL(&bleClientsLock);
+  return n;
 }
 
 static void bleClientRemove(uint16_t handle) {
@@ -139,6 +169,7 @@ static void bleClientRemove(uint16_t handle) {
       break;
     }
   }
+  countStreamClients();
   taskEXIT_CRITICAL(&bleClientsLock);
 }
 
@@ -370,7 +401,7 @@ static void onWifiEvent(void*, esp_event_base_t base, int32_t id, void* data) {
 
 // ---------------------------------------------------------------------------
 // Radio switches: the soft AP and the STA can each be turned off. Saved in NVS namespace "radio" (u8 "ap" /
-// "sta", missing = on) and applied at the next boot. Both off: Wi-Fi is not started at all; BLE stays, so the
+// "sta", missing = on) and applied at the next boot (BLE stream mode, "stream", is kept there too: see the BLE part). Both off: Wi-Fi is not started at all; BLE stays, so the
 // Web page / tools/ble-config.py can turn them back on.
 
 
@@ -389,7 +420,7 @@ static bool radioSave(const char* key, bool on) {
   if (nvs_open("radio", NVS_READWRITE, &h) != ESP_OK) return false;
   const bool ok = nvs_set_u8(h, key, on) == ESP_OK && nvs_commit(h) == ESP_OK;
   nvs_close(h);
-  if (ok) ESP_LOGI(TAG, "radio: %s %s from the next boot", key, on ? "on" : "off");
+  if (ok) ESP_LOGI(TAG, "radio: %s %s saved", key, on ? "on" : "off");
   return ok;
 }
 
@@ -463,6 +494,14 @@ static void initWifi() {
 //   wifi   (read):  the Wi-Fi networks (no passwords); (write): add / update / delete one, see wifinets.h
 //   ctrl   (read):  magnetometer calibration state and the radio switches, see ctrlJson()
 //          (write): one command, see onCtrlWrite()
+//
+// BLE stream mode (off unless turned on: the screen's BLE page, ctrl "stream=1", console "stream 1"; saved, and
+// it takes effect at once): every record is also sent over BLE, for receivers of the RaceBox BLE protocol
+// (esp32-racebox's bridge, once it accepts our name). The logger is advertised as "Logbox-Gps-Stream" instead of
+// "logbo-XXXX" (the config service's UUID stays in the advertisement, so the page and ble-config.py still find
+// it), and a client that subscribes to the TX characteristic of the Nordic UART service gets every record as a
+// data message in that protocol's format (record::toRaceBox). The service is always there (services cannot be added
+// once the host runs); with the mode off nothing is sent on it. Its characteristics need no encryption.
 
 // 128-bit UUIDs are stored little-endian.
 static constexpr ble_uuid128_t uuid128(const uint8_t (&be)[16]) {
@@ -482,8 +521,68 @@ static constexpr ble_uuid128_t kConfigWifi = uuid128(
 static constexpr ble_uuid128_t kConfigCtrl = uuid128(
     {0x9B, 0x3C, 0x00, 0x04, 0x4E, 0x5F, 0x4A, 0x2B, 0x8C, 0x6D, 0x2F, 0x1E, 0x0A, 0x7B, 0x5C, 0x3D});
 
+// 6E400001-B5A3-F393-E0A9-E50E24DCCA9E (Nordic UART service), ...0002 (RX: written by the client), ...0003 (TX: notify)
+static constexpr ble_uuid128_t kUartService = uuid128(
+    {0x6E, 0x40, 0x00, 0x01, 0xB5, 0xA3, 0xF3, 0x93, 0xE0, 0xA9, 0xE5, 0x0E, 0x24, 0xDC, 0xCA, 0x9E});
+static constexpr ble_uuid128_t kUartRx = uuid128(
+    {0x6E, 0x40, 0x00, 0x02, 0xB5, 0xA3, 0xF3, 0x93, 0xE0, 0xA9, 0xE5, 0x0E, 0x24, 0xDC, 0xCA, 0x9E});
+static constexpr ble_uuid128_t kUartTx = uuid128(
+    {0x6E, 0x40, 0x00, 0x03, 0xB5, 0xA3, 0xF3, 0x93, 0xE0, 0xA9, 0xE5, 0x0E, 0x24, 0xDC, 0xCA, 0x9E});
+
 static uint8_t ownAddrType;
 static std::atomic<bool> configWindowOpen{true};
+static std::atomic<bool> streamOn{false};      // BLE stream mode
+static const char kStreamName[] = "Logbox-Gps-Stream";  // the name advertised in BLE stream mode
+static uint16_t uartTxHandle;
+static std::atomic<uint32_t> streamDropped{0};  // messages not (completely) sent: no buffer, link too slow
+
+// The saved switch (NVS radio/stream, missing = off), read at boot; changed with setStreamMode().
+static bool streamSaved() {
+  nvs_handle_t h;
+  if (nvs_open("radio", NVS_READONLY, &h) != ESP_OK) return false;
+  uint8_t v = 0;
+  const bool on = nvs_get_u8(h, "stream", &v) == ESP_OK && v != 0;
+  nvs_close(h);
+  return on;
+}
+
+// {"on":true,"name":"Logbox-Gps-Stream","clients":1}: the mode, the name it is advertised with in BLE stream
+// mode, and how many clients are getting the messages now
+static size_t streamJson(char* buf, size_t size) {
+  const bool on = streamOn;
+  const int n = snprintf(buf, size, "{\"on\":%s,\"name\":\"%s\",\"clients\":%d}", on ? "true" : "false",
+                         kStreamName, on ? streamClients.load() : 0);
+  return n > 0 && static_cast<size_t>(n) < size ? n : 0;
+}
+
+// Turns BLE stream mode on / off now (new advertised name; clients stay connected) and saves it. False: not saved
+// (applied all the same, until the next boot).
+static bool setStreamMode(bool on);
+
+// One record to every stream client, cut into notifications of what the client's MTU takes (20 bytes without
+// an MTU exchange; the bridge asks for more and gets the 88 bytes in one). Called from
+// the task that made the record. Nothing is queued here: what NimBLE can't take now is dropped.
+static void notifyStream(const record::Record& r) {
+  if (!streamOn || !streamClients) return;
+  uint8_t frame[record::kRaceBoxFrameLen];
+  if (!record::toRaceBox(r, frame, sizeof(frame))) return;
+  uint16_t handles[CONFIG_BT_NIMBLE_MAX_CONNECTIONS];
+  const int n = streamClientHandles(handles);
+  for (int i = 0; i < n; i++) {
+    const uint16_t mtu = ble_att_mtu(handles[i]);
+    if (mtu <= 3) continue;  // 0: the connection has just gone
+    const size_t chunk = mtu - 3;
+    for (size_t off = 0; off < sizeof(frame); off += chunk) {
+      const size_t len = sizeof(frame) - off < chunk ? sizeof(frame) - off : chunk;
+      os_mbuf* om = ble_hs_mbuf_from_flat(frame + off, len);
+      // The rest of the message is left out too: the client's parser finds the next one by its checksum
+      if (!om || ble_gatts_notify_custom(handles[i], uartTxHandle, om) != 0) {
+        streamDropped++;
+        break;
+      }
+    }
+  }
+}
 
 // {"level":75,"charging":false,"full":false,"mv":3912,"ma":-180} (mv / ma only with the battery base and when
 // asked for), or null without a battery source.
@@ -560,12 +659,14 @@ static size_t magCalJsonOnly(char* buf, size_t size) {
   return n > 0 && static_cast<size_t>(n) < size ? n : 0;
 }
 
-// ctrl read: {"magcal":{...magCalJsonOnly},"radio":{...radioJson},"backlight":{"level":5,"levels":5}}
+// ctrl read: {"magcal":{...magCalJsonOnly},"radio":{...radioJson},"backlight":{"level":5,"levels":5},
+//             "stream":{...streamJson}}
 static size_t ctrlJson(char* buf, size_t size) {
-  char mag[256], radio[96];
-  if (!magCalJsonOnly(mag, sizeof(mag)) || !radioJson(radio, sizeof(radio))) return 0;
-  const int n = snprintf(buf, size, "{\"magcal\":%s,\"radio\":%s,\"backlight\":{\"level\":%d,\"levels\":%d}}", mag,
-                         radio, logger::displayBacklight(), logger::kBacklightLevels);
+  char mag[256], radio[96], stream[96];
+  if (!magCalJsonOnly(mag, sizeof(mag)) || !radioJson(radio, sizeof(radio)) || !streamJson(stream, sizeof(stream))) return 0;
+  const int n = snprintf(buf, size,
+                         "{\"magcal\":%s,\"radio\":%s,\"backlight\":{\"level\":%d,\"levels\":%d},\"stream\":%s}", mag,
+                         radio, logger::displayBacklight(), logger::kBacklightLevels, stream);
   return n > 0 && static_cast<size_t>(n) < size ? n : 0;
 }
 
@@ -584,6 +685,7 @@ static void rebootSoon() {
 //   mag=start / done / cancel / clear  magnetometer calibration (as the STATUS page and the serial console)
 //   wifi=clear                         forget all Wi-Fi networks
 //   ap=0 / ap=1, sta=0 / sta=1         turn the soft AP / the STA off or on from the next boot
+//   stream=0 / stream=1                BLE stream mode off / on (at once, saved)
 //   bl=1 .. bl=5                       backlight brightness (saved; also A / C held on the unit)
 //   reboot=1
 // Unknown commands, and a calibration finish that fails, are refused with ATT error 0x13 (value not allowed);
@@ -609,6 +711,10 @@ static int onCtrlWrite(const char* cmd) {
     const char* v = strchr(cmd, '=') + 1;
     if (strcmp(v, "0") && strcmp(v, "1")) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     if (!radioSave(cmd[0] == 'a' ? "ap" : "sta", v[0] == '1')) return BLE_ATT_ERR_UNLIKELY;
+  } else if (!strncmp(cmd, "stream=", 7)) {
+    const char* v = cmd + 7;
+    if (strcmp(v, "0") && strcmp(v, "1")) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    if (!setStreamMode(v[0] == '1')) return BLE_ATT_ERR_UNLIKELY;  // applied, not saved
   } else if (!strncmp(cmd, "bl=", 3)) {
     const char* v = cmd + 3;
     if (v[0] < '1' || v[0] > '0' + logger::kBacklightLevels || v[1]) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
@@ -637,7 +743,7 @@ static int replyRead(ble_gatt_access_ctxt* ctxt, const char* what, const char* j
 
 static int onCtrlAccess(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*) {
   if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
-    char json[480];  // magcal (<256) + radio (<96) + backlight
+    char json[512];  // magcal (<256) + radio (<96) + backlight + stream (<96); an attribute holds at most 512
     const size_t n = ctrlJson(json, sizeof(json));
     return replyRead(ctxt, "ctrl", json, n);
   }
@@ -713,8 +819,32 @@ static const ble_gatt_svc_def kConfigSvcs[] = {
     {},
 };
 
+// UART service of BLE stream mode. TX only notifies (while the mode is on). RX takes the commands of the
+// RaceBox BLE protocol (recording settings, ...): accepted and ignored, there is nothing to answer them with.
+static int onUartAccess(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*) {
+  return ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR ? 0 : BLE_ATT_ERR_UNLIKELY;
+}
+
+static const ble_gatt_chr_def kUartChrs[] = {
+    {.uuid = &kUartRx.u, .access_cb = onUartAccess, .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP},
+    {.uuid = &kUartTx.u, .access_cb = onUartAccess, .flags = BLE_GATT_CHR_F_NOTIFY, .val_handle = &uartTxHandle},
+    {},
+};
+
+static const ble_gatt_svc_def kUartSvcs[] = {
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &kUartService.u, .characteristics = kUartChrs},
+    {},
+};
+
 static int onConfigGapEvent(ble_gap_event* ev, void*);
 
+// Advertising that could not be started is tried again after 2 s, then 4, 8 ... up to every 30 s, until it
+// starts (or is no longer wanted). Without this it would stay off until a client connects or disconnects, and
+// with no client connected none could ever come.
+static esp_timer_handle_t advRetryTimer;
+static uint32_t advRetryS = 0;  // delay of the retry pending or last made, 0 after a success (BLE host task only)
+
+// BLE host task only (GAP events, the host's sync, the events of setStreamMode() and of the retry timer).
 static void startConfigAdvertising() {
   if (!configWindowOpen || bleClientsConnected() >= CONFIG_BT_NIMBLE_MAX_CONNECTIONS || ble_gap_adv_active()) {
     return;
@@ -739,7 +869,41 @@ static void startConfigAdvertising() {
   if (rc == 0) {
     rc = ble_gap_adv_start(ownAddrType, nullptr, BLE_HS_FOREVER, &params, onConfigGapEvent, nullptr);
   }
-  if (rc != 0) ESP_LOGE(TAG, "Config advertising failed: %d", rc);
+  if (rc == 0) {
+    if (advRetryS) ESP_LOGI(TAG, "Config advertising started again");
+    advRetryS = 0;
+    return;
+  }
+  advRetryS = !advRetryS ? 2 : advRetryS < 15 ? advRetryS * 2 : 30;
+  ESP_LOGE(TAG, "Config advertising failed: %d, trying again in %lu s", rc, static_cast<unsigned long>(advRetryS));
+  esp_timer_stop(advRetryTimer);  // one pending retry at a time
+  esp_timer_start_once(advRetryTimer, advRetryS * 1000000ULL);
+}
+
+// The advertised name follows the mode: the name is in the scan response, so advertising is stopped and started
+// again. Both on the BLE host task, as two events of its queue: NimBLE does not promise that an
+// ble_gap_adv_start() right after ble_gap_adv_stop() works (see ble_gap_adv_stop() in ble_gap.h).
+static ble_npl_event advRenameEvent, advRestartEvent;
+
+static void onAdvRestart(ble_npl_event*) { startConfigAdvertising(); }
+
+static void onAdvRename(ble_npl_event*) {
+  ble_svc_gap_device_name_set(streamOn ? kStreamName : deviceName);
+  ble_gap_adv_stop();
+  ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &advRestartEvent);
+}
+
+static bool setStreamMode(bool on) {
+  static SemaphoreHandle_t lock = xSemaphoreCreateMutex();  // called from the BLE host, console and display tasks
+  xSemaphoreTake(lock, portMAX_DELAY);  // saved and applied together: the last one saved is the one in effect
+  const bool saved = radioSave("stream", on);
+  streamOn = on;
+  // Before the host has synced: onBleSync() starts with the right name. An event already queued is not queued
+  // twice; it reads the mode when it runs.
+  if (ble_hs_synced()) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &advRenameEvent);
+  xSemaphoreGive(lock);
+  ESP_LOGI(TAG, "BLE stream mode %s, advertised as \"%s\"", on ? "on" : "off", on ? kStreamName : deviceName);
+  return saved;
 }
 
 static void closeConfigWindow(void*) {
@@ -756,7 +920,8 @@ static int onConfigGapEvent(ble_gap_event* ev, void*) {
         bleClientAdd(ev->connect.conn_handle);
         ESP_LOGI(TAG, "Config client connected (%d of %d)", bleClientsConnected(), CONFIG_BT_NIMBLE_MAX_CONNECTIONS);
         // Ask the client to pair right away; macOS does not start pairing on its
-        // own when a read fails with "insufficient encryption".
+        // own when a read fails with "insufficient encryption". (A stream client is asked too: it is not
+        // known yet which kind this is. The UART service works whether it pairs or not.)
         ble_gap_security_initiate(ev->connect.conn_handle);
       }
       startConfigAdvertising();  // advertising stops on a connection: go on while there is room for another client
@@ -765,6 +930,15 @@ static int onConfigGapEvent(ble_gap_event* ev, void*) {
       bleClientRemove(ev->disconnect.conn.conn_handle);
       ESP_LOGI(TAG, "Config client disconnected, reason=0x%x (%d left)", ev->disconnect.reason, bleClientsConnected());
       startConfigAdvertising();
+      break;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+      // Also sent with cur_notify 0 when the client disconnects
+      if (ev->subscribe.attr_handle == uartTxHandle) {
+        bleClientSetStream(ev->subscribe.conn_handle, ev->subscribe.cur_notify);
+        ESP_LOGI(TAG, "Stream client (conn %d) %s, MTU %d (%d getting messages)", ev->subscribe.conn_handle,
+                 ev->subscribe.cur_notify ? "subscribed" : "unsubscribed", ble_att_mtu(ev->subscribe.conn_handle),
+                 streamClients.load());
+      }
       break;
     case BLE_GAP_EVENT_ENC_CHANGE:
       ESP_LOGI(TAG, "Config link encryption (conn %d): %s (status %d)", ev->enc_change.conn_handle,
@@ -791,7 +965,7 @@ static int onConfigGapEvent(ble_gap_event* ev, void*) {
 static void onBleSync() {
   ESP_ERROR_CHECK(ble_hs_util_ensure_addr(0));
   ESP_ERROR_CHECK(ble_hs_id_infer_auto(0, &ownAddrType));
-  ble_svc_gap_device_name_set(deviceName);
+  ble_svc_gap_device_name_set(streamOn ? kStreamName : deviceName);
   startConfigAdvertising();
 }
 
@@ -815,6 +989,17 @@ static void initBle() {
   ble_svc_gatt_init();
   ESP_ERROR_CHECK(ble_gatts_count_cfg(kConfigSvcs));
   ESP_ERROR_CHECK(ble_gatts_add_svcs(kConfigSvcs));
+  ble_npl_event_init(&advRenameEvent, onAdvRename, nullptr);
+  ble_npl_event_init(&advRestartEvent, onAdvRestart, nullptr);
+  // The retry runs on the host task like every other start (the timer task only queues the event)
+  const esp_timer_create_args_t retry = {
+      .callback = [](void*) { ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &advRestartEvent); },
+      .name = "adv_retry"};
+  ESP_ERROR_CHECK(esp_timer_create(&retry, &advRetryTimer));
+  ESP_ERROR_CHECK(ble_gatts_count_cfg(kUartSvcs));
+  ESP_ERROR_CHECK(ble_gatts_add_svcs(kUartSvcs));
+  streamOn = streamSaved();
+  if (streamOn) ESP_LOGI(TAG, "BLE stream mode: advertised as \"%s\"", kStreamName);
   nimble_port_freertos_init(bleHostTask);
 
   const esp_timer_create_args_t window = {.callback = closeConfigWindow, .name = "config_window"};
@@ -851,6 +1036,9 @@ static void publishStatus(const record::Record* r) {
   ds.magCalResult = magCalResult;
   ds.magCalResultAtUs = magCalResultAtUs;
   ds.bleClients = bleClients;
+  ds.streamOn = streamOn;
+  ds.streamClients = ds.streamOn ? streamClients.load() : 0;
+  strlcpy(ds.bleName, ds.streamOn ? kStreamName : deviceName, sizeof(ds.bleName));
   ds.wifiConfigured = wifiCount > 0;
   ds.apOn = radioApOn;
   ds.staOn = radioStaOn;
@@ -953,6 +1141,7 @@ static void emitRecord(const gnss::Pvt* pvt) {
   static uint32_t seq = 0;
   records++;
   sdlog::write(r);
+  notifyStream(r);
   publishStatus(&r);
 
   static char json[record::kMaxUdpPayload + 1];
@@ -1099,7 +1288,7 @@ static void sendStatus() {
       "\"gnss\":{\"configured\":%s,\"baud\":%lu,\"pvt\":%lu,\"checksum_errors\":%lu,\"other\":%lu,\"bytes\":%lu},"
       "\"imu\":%s,\"mag\":%s,\"mag_cal\":%s,\"baro\":%s,\"rec\":%d,\"log\":\"%s\",\"udp_errors\":%lu,"
       "\"wifi_configured\":%s,\"wifi_rssi\":%d,\"ip\":\"" IPSTR "\",\"free_heap\":%lu,\"battery\":%s,"
-      "\"boot\":%lu,\"reset\":\"%s\",\"i2c_resets\":%lu}",
+      "\"boot\":%lu,\"reset\":\"%s\",\"i2c_resets\":%lu,\"stream_clients\":%d,\"stream_dropped\":%lu}",
       static_cast<unsigned long>(esp_timer_get_time() / 1000), static_cast<unsigned long>(records.load()),
       gs.configured ? "true" : "false", static_cast<unsigned long>(gs.baud), static_cast<unsigned long>(gs.pvt),
       static_cast<unsigned long>(gs.checksumErrors), static_cast<unsigned long>(gs.otherMsgs),
@@ -1108,7 +1297,8 @@ static void sendStatus() {
       imuStatus.bmp280 ? "true" : "false",
       static_cast<int>(sdlog::state()), sdlog::fileName(), static_cast<unsigned long>(udpErrors.load()),
       wifiCount > 0 ? "true" : "false", rssi, IP2STR(&ip.ip), static_cast<unsigned long>(esp_get_free_heap_size()),
-      bat, static_cast<unsigned long>(bootCount), resetReason, static_cast<unsigned long>(imu::busResets()));
+      bat, static_cast<unsigned long>(bootCount), resetReason, static_cast<unsigned long>(imu::busResets()),
+      streamClients.load(), static_cast<unsigned long>(streamDropped.load()));
   if (n > 0 && static_cast<size_t>(n) < sizeof(json)) sendUdp(json, n);
   ESP_LOGI(TAG, "%s", json);
 }
@@ -1142,6 +1332,8 @@ static void watchdogTask(void*) {
 //   wifi-clear                           delete all networks
 //   radio                                the AP / STA switches (JSON); radio ap=0, radio sta=1, ... to change
 //                                        them (from the next boot), reboot to restart
+//   stream                               BLE stream mode (JSON); stream 0 / stream 1 to turn it off / on (at
+//                                        once, saved)
 //   mag-cal                              start the magnetometer calibration (rotate the unit in every
 //                                        direction), mag-cal-done to finish it
 //   mag-clear                            forget the magnetometer calibration
@@ -1204,6 +1396,16 @@ static void handleCommand(char* line) {
     } else {
       printf(radioSave(cmd[0] == 'a' ? "ap" : "sta", v[0] == '1') ? "OK saved; takes effect after reboot\n"
                                                                   : "ERR NVS write failed\n");
+    }
+  } else if (strcmp(line, "stream") == 0) {
+    char json[96];
+    if (streamJson(json, sizeof(json))) printf("%s\n", json);
+  } else if (!strncmp(line, "stream ", 7)) {
+    const char* v = line + 7;
+    if (strcmp(v, "0") && strcmp(v, "1")) {
+      printf("ERR usage: stream 0|1\n");
+    } else {
+      printf(setStreamMode(v[0] == '1') ? "OK\n" : "ERR applied but not saved (NVS write failed)\n");
     }
   } else if (!strncmp(line, "backlight", 9) && (!line[9] || line[9] == ' ')) {
     const char* v = line[9] ? line + 10 : "";
@@ -1335,6 +1537,8 @@ void logger::onMagCalFinish() {
 }
 
 void logger::onMagCalCancel() { imu::magCalCancel(); }
+
+void logger::onStreamToggle() { setStreamMode(!streamOn); }
 
 void logger::onLongPress() {
   if (sdlog::state() == sdlog::State::Rec) {

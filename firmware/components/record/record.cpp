@@ -3,6 +3,8 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "ubx.h"
+
 namespace record {
 namespace {
 
@@ -189,6 +191,58 @@ size_t toJson(const Record& r, uint32_t seq, const char* device, char* buf, size
       p.headingValid() ? t : f, p.pDOP / 100.0, bat, car, r.hasPvt ? t : f, p.velN / 1e3, p.velE / 1e3, p.velD / 1e3, raw, mag, s.magValid && s.magCal ? t : f,
       press, temp);
   return n > 0 && static_cast<size_t>(n) < size ? static_cast<size_t>(n) : 0;
+}
+
+size_t toRaceBox(const Record& r, uint8_t* buf, size_t size) {
+  const gnss::Pvt& p = r.pvt;
+  uint8_t d[kRaceBoxPayloadLen] = {};
+  const auto u16 = [&d](size_t at, uint16_t v) {
+    d[at] = static_cast<uint8_t>(v);
+    d[at + 1] = static_cast<uint8_t>(v >> 8);
+  };
+  const auto u32 = [&d](size_t at, uint32_t v) {
+    for (int k = 0; k < 4; k++) d[at + k] = static_cast<uint8_t>(v >> (8 * k));
+  };
+  // Scaled and rounded into an int16 (clamped; a NaN becomes 0)
+  const auto i16 = [&u16](size_t at, float v, float scale) {
+    const float x = v * scale;
+    const long n = !isfinite(x) ? 0 : x > 32767 ? 32767 : x < -32768 ? -32768 : lroundf(x);
+    u16(at, static_cast<uint16_t>(static_cast<int16_t>(n)));
+  };
+  u32(0, p.iTOW);
+  u16(4, p.year);
+  d[6] = p.month, d[7] = p.day, d[8] = p.hour, d[9] = p.min, d[10] = p.sec;
+  d[11] = p.valid & 0x0F;  // date, time, fully resolved, magnetic declination: the same bits as NAV-PVT
+  u32(12, p.tAcc);
+  u32(16, static_cast<uint32_t>(p.nano));
+  d[20] = p.fixType == 2 ? 2 : p.fixType == 3 || p.fixType == 4 ? 3 : 0;  // RaceBox: 0 none, 2 2D, 3 3D
+  // NAV-PVT's flags, with "valid heading" (bit 5) as in the JSON: the receiver never sets it by itself
+  d[21] = static_cast<uint8_t>((p.flags & ~0x20) | (p.headingValid() ? 0x20 : 0));
+  d[22] = p.flags2;
+  d[23] = p.numSV;
+  u32(24, static_cast<uint32_t>(p.lon));
+  u32(28, static_cast<uint32_t>(p.lat));
+  u32(32, static_cast<uint32_t>(p.height));
+  u32(36, static_cast<uint32_t>(p.hMSL));
+  u32(40, p.hAcc);
+  u32(44, p.vAcc);
+  u32(48, static_cast<uint32_t>(p.gSpeed));
+  u32(52, static_cast<uint32_t>(p.headMot));
+  u32(56, p.sAcc);
+  u32(60, p.headAcc);
+  u16(64, p.pDOP);
+  // bit 0: invalid lat / lon / alt. Also whenever the fix above says "none" (time only, dead reckoning only)
+  d[66] = r.hasPvt && !(p.flags3 & 0x01) && d[20] != 0 ? 0 : 0x01;
+  if (r.battery.valid) {  // RaceBox Mini: bit 7 charging, bits 6..0 percent
+    d[67] = static_cast<uint8_t>((r.battery.level > 100 ? 100 : r.battery.level) | (r.battery.charging ? 0x80 : 0));
+  }
+  if (r.carValid) {
+    for (int k = 0; k < 3; k++) {
+      i16(68 + 2 * k, r.carG[k], 1000);    // milli-g
+      i16(74 + 2 * k, r.carGyro[k], 100);  // centi-deg/s
+    }
+  }
+  return ubx::buildFrame(kRaceBoxClass, kRaceBoxDataId, d, sizeof(d), buf, size);
 }
 
 }  // namespace record
