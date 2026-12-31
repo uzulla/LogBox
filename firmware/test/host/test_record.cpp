@@ -260,7 +260,10 @@ void test_racebox_frame() {
   TEST_ASSERT_EQUAL(3, payload(r)[20]);
   r.pvt.fixType = 5;
   TEST_ASSERT_EQUAL(0, payload(r)[20]);
+  TEST_ASSERT_EQUAL_HEX8(0x01, payload(r)[66]);  // no fix: no position either
   // The receiver's own "invalid lat / lon / height" flag
+  r.pvt.fixType = 3;
+  TEST_ASSERT_EQUAL_HEX8(0x00, payload(r)[66]);
   r.pvt.flags3 = 0x01;
   TEST_ASSERT_EQUAL_HEX8(0x01, payload(r)[66]);
   // What the JSON shows as null: car axes not known yet, no battery source

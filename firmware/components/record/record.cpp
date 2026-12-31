@@ -231,7 +231,8 @@ size_t toRaceBox(const Record& r, uint8_t* buf, size_t size) {
   u32(56, p.sAcc);
   u32(60, p.headAcc);
   u16(64, p.pDOP);
-  d[66] = r.hasPvt && !(p.flags3 & 0x01) && p.fixType >= 2 ? 0 : 0x01;  // bit 0: invalid lat / lon / alt
+  // bit 0: invalid lat / lon / alt. Also whenever the fix above says "none" (time only, dead reckoning only)
+  d[66] = r.hasPvt && !(p.flags3 & 0x01) && d[20] != 0 ? 0 : 0x01;
   if (r.battery.valid) {  // RaceBox Mini: bit 7 charging, bits 6..0 percent
     d[67] = static_cast<uint8_t>((r.battery.level > 100 ? 100 : r.battery.level) | (r.battery.charging ? 0x80 : 0));
   }

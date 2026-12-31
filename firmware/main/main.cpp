@@ -34,6 +34,7 @@
 #include "host/ble_store.h"
 #include "host/util/util.h"
 #include "lwip/sockets.h"
+#include "nimble/nimble_npl.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "nvs.h"
@@ -864,16 +865,27 @@ static void startConfigAdvertising() {
   if (rc != 0) ESP_LOGE(TAG, "Config advertising failed: %d", rc);
 }
 
+// The advertised name follows the mode: the name is in the scan response, so advertising is stopped and started
+// again. Both on the BLE host task, as two events of its queue: NimBLE does not promise that an
+// ble_gap_adv_start() right after ble_gap_adv_stop() works (see ble_gap_adv_stop() in ble_gap.h).
+static ble_npl_event advRenameEvent, advRestartEvent;
+
+static void onAdvRestart(ble_npl_event*) { startConfigAdvertising(); }
+
+static void onAdvRename(ble_npl_event*) {
+  ble_svc_gap_device_name_set(streamOn ? kStreamName : deviceName);
+  ble_gap_adv_stop();
+  ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &advRestartEvent);
+}
+
 static bool setStreamMode(bool on) {
-  const bool saved = radioSave("stream", on);
   static SemaphoreHandle_t lock = xSemaphoreCreateMutex();  // called from the BLE host, console and display tasks
-  xSemaphoreTake(lock, portMAX_DELAY);
+  xSemaphoreTake(lock, portMAX_DELAY);  // saved and applied together: the last one saved is the one in effect
+  const bool saved = radioSave("stream", on);
   streamOn = on;
-  if (ble_hs_synced()) {  // before that: onBleSync() starts with the right name
-    ble_svc_gap_device_name_set(on ? kStreamName : deviceName);
-    ble_gap_adv_stop();  // the name is in the scan response: advertise again with the new one
-    startConfigAdvertising();
-  }
+  // Before the host has synced: onBleSync() starts with the right name. An event already queued is not queued
+  // twice; it reads the mode when it runs.
+  if (ble_hs_synced()) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &advRenameEvent);
   xSemaphoreGive(lock);
   ESP_LOGI(TAG, "BLE stream mode %s, advertised as \"%s\"", on ? "on" : "off", on ? kStreamName : deviceName);
   return saved;
@@ -962,6 +974,8 @@ static void initBle() {
   ble_svc_gatt_init();
   ESP_ERROR_CHECK(ble_gatts_count_cfg(kConfigSvcs));
   ESP_ERROR_CHECK(ble_gatts_add_svcs(kConfigSvcs));
+  ble_npl_event_init(&advRenameEvent, onAdvRename, nullptr);
+  ble_npl_event_init(&advRestartEvent, onAdvRestart, nullptr);
   ESP_ERROR_CHECK(ble_gatts_count_cfg(kUartSvcs));
   ESP_ERROR_CHECK(ble_gatts_add_svcs(kUartSvcs));
   streamOn = streamSaved();
