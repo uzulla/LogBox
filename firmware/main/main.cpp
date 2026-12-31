@@ -838,6 +838,13 @@ static const ble_gatt_svc_def kUartSvcs[] = {
 
 static int onConfigGapEvent(ble_gap_event* ev, void*);
 
+// Advertising that could not be started is tried again after 2 s, then 4, 8 ... up to every 30 s, until it
+// starts (or is no longer wanted). Without this it would stay off until a client connects or disconnects, and
+// with no client connected none could ever come.
+static esp_timer_handle_t advRetryTimer;
+static uint32_t advRetryS = 0;  // delay of the retry pending or last made, 0 after a success (BLE host task only)
+
+// BLE host task only (GAP events, the host's sync, the events of setStreamMode() and of the retry timer).
 static void startConfigAdvertising() {
   if (!configWindowOpen || bleClientsConnected() >= CONFIG_BT_NIMBLE_MAX_CONNECTIONS || ble_gap_adv_active()) {
     return;
@@ -862,7 +869,15 @@ static void startConfigAdvertising() {
   if (rc == 0) {
     rc = ble_gap_adv_start(ownAddrType, nullptr, BLE_HS_FOREVER, &params, onConfigGapEvent, nullptr);
   }
-  if (rc != 0) ESP_LOGE(TAG, "Config advertising failed: %d", rc);
+  if (rc == 0) {
+    if (advRetryS) ESP_LOGI(TAG, "Config advertising started again");
+    advRetryS = 0;
+    return;
+  }
+  advRetryS = !advRetryS ? 2 : advRetryS < 15 ? advRetryS * 2 : 30;
+  ESP_LOGE(TAG, "Config advertising failed: %d, trying again in %lu s", rc, static_cast<unsigned long>(advRetryS));
+  esp_timer_stop(advRetryTimer);  // one pending retry at a time
+  esp_timer_start_once(advRetryTimer, advRetryS * 1000000ULL);
 }
 
 // The advertised name follows the mode: the name is in the scan response, so advertising is stopped and started
@@ -976,6 +991,11 @@ static void initBle() {
   ESP_ERROR_CHECK(ble_gatts_add_svcs(kConfigSvcs));
   ble_npl_event_init(&advRenameEvent, onAdvRename, nullptr);
   ble_npl_event_init(&advRestartEvent, onAdvRestart, nullptr);
+  // The retry runs on the host task like every other start (the timer task only queues the event)
+  const esp_timer_create_args_t retry = {
+      .callback = [](void*) { ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &advRestartEvent); },
+      .name = "adv_retry"};
+  ESP_ERROR_CHECK(esp_timer_create(&retry, &advRetryTimer));
   ESP_ERROR_CHECK(ble_gatts_count_cfg(kUartSvcs));
   ESP_ERROR_CHECK(ble_gatts_add_svcs(kUartSvcs));
   streamOn = streamSaved();

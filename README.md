@@ -177,7 +177,9 @@ to names starting with `RaceBox `; logbo is not a RaceBox and does not use that 
 - `uv run tools/ble-config.py ctrl stream=1` (`stream=0`: off), the Web page (BLE ストリームモード), or `stream 1`
   on the serial console.
 
-It takes effect at once (no reboot; clients already connected stay) and is saved (NVS).
+It takes effect at once (no reboot; clients already connected stay) and is saved (NVS). If advertising cannot be
+started (after a change of the name, or after a client connected / disconnected), it is tried again after 2 s, then
+4, 8 ... up to every 30 s.
 
 - The advertised name becomes `Logbox-Gps-Stream` instead of `logbo-XXXX`. The config service stays and its UUID
   stays in the advertisement, so the Web page and `ble-config.py` connect as before (`--name` has to be the new
